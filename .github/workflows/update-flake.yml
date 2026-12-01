@@ -1,0 +1,135 @@
+name: Update flake
+
+# Nightly: move nix-utils' nixpkgs to the latest stable NixOS release when a new
+# one is out (see .github/scripts/nixpkgs-release.sh), otherwise to the latest
+# commit of the release it already tracks; move unstable (claude, opencode) and
+# nixGL to their latest; run every check against that; commit it to the default
+# branch if they all pass. A release switch that fails its checks stalls
+# the updates until someone fixes it -- the red run is the notice.
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-flake
+  cancel-in-progress: false
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+      message: ${{ steps.update.outputs.message }}
+      branch: ${{ steps.branch.outputs.branch }}
+
+    steps:
+      - name: Only on the default branch
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          default=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+          if [ "$GITHUB_REF_NAME" != "$default" ]; then
+            echo "::error::run this on $default, not $GITHUB_REF_NAME: the update is committed to $default"
+            exit 1
+          fi
+          echo "branch=$default" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Pin every job in this run to the same commit; the final push then
+          # only fast-forwards if the branch hasn't moved since.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Bump the release, or update within it
+        id: update
+        run: |
+          releases=$(.github/scripts/nixpkgs-release.sh nix-utils/flake.nix)
+          read -r from to <<<"$releases"
+          nix flake update --flake ./nix-utils
+          if [ "$from" != "$to" ]; then
+            message="nixpkgs: nixos-$from -> nixos-$to"
+          else
+            message="update flake lock"
+          fi
+          if git diff --quiet -- nix-utils/flake.nix nix-utils/flake.lock; then
+            changed=false
+          else
+            changed=true
+          fi
+          git diff --stat -- nix-utils/flake.nix nix-utils/flake.lock
+          echo "$message (changed: $changed)"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "message=$message" >> "$GITHUB_OUTPUT"
+
+      - name: Upload candidate
+        if: steps.update.outputs.changed == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flake-candidate
+          # Stored without the nix-utils/ prefix (the paths' common ancestor is
+          # the artifact root); every download puts them back under nix-utils/.
+          path: |
+            nix-utils/flake.nix
+            nix-utils/flake.lock
+          if-no-files-found: error
+          retention-days: 7
+
+  checks:
+    # Exactly what CI runs on a PR: this gates an unreviewed commit to the
+    # default branch. Skipped when nothing changed, which skips the commit too.
+    needs: [lock]
+    if: needs.lock.outputs.changed == 'true'
+    uses: ./.github/workflows/checks.yml
+    with:
+      flake-artifact: flake-candidate
+
+  commit:
+    # Only reached if every check passed.
+    needs: [lock, checks]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        # The commit the checks ran against, NOT the branch's current head.
+        # Credentials stay persisted here: this job pushes.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Use candidate
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: flake-candidate
+          path: nix-utils
+
+      - name: Commit and push
+        env:
+          MESSAGE: ${{ needs.lock.outputs.message }}
+          BRANCH: ${{ needs.lock.outputs.branch }}
+        run: |
+          if git diff --quiet -- nix-utils/flake.nix nix-utils/flake.lock; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nix-utils/flake.nix nix-utils/flake.lock
+          git commit -m "$MESSAGE"
+          # Non-force push from the tested commit: rejected (non-fast-forward)
+          # if the branch moved during the run, so an untested combination never
+          # lands. The next night's run tries again from the new head.
+          git push origin "HEAD:$BRANCH"
