@@ -1,0 +1,107 @@
+name: Checks
+
+# Every check of the nix-utils flake on x86_64-linux and aarch64-linux: the
+# scripts-env build and the NixOS VM tests, each on a native runner. GitHub's
+# arm64 runners have no KVM, so the aarch64 VM tests run emulated (tcg).
+# Reusable, so CI and the flake update gate on exactly the same thing: whatever
+# a PR has to pass, an unreviewed lock bump has to pass too.
+on:
+  workflow_call:
+    inputs:
+      flake-artifact:
+        description: >
+          Name of an artifact holding flake.nix and flake.lock to test in place of
+          nix-utils/'s (the flake update's candidate). Empty: test the checkout as is.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    # The list of checks comes from the flake, never from this file: a check
+    # added there runs here with no change. Only names are read, so this never
+    # builds anything (libreoffice's import-from-derivation stays unforced).
+    runs-on: ubuntu-latest
+    outputs:
+      checks: ${{ steps.list.outputs.checks }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # This job evaluates incoming flake code; don't leave a token in .git.
+          persist-credentials: false
+
+      - name: Use candidate flake
+        if: inputs.flake-artifact != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ inputs.flake-artifact }}
+          path: nix-utils
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: List checks
+        id: list
+        # One {system, check} entry per check of every system CI covers.
+        run: |
+          # shellcheck disable=SC2016 # ${system} below is Nix interpolation, not shell
+          checks=$(nix eval --json ./nix-utils#checks --apply '
+            checks: builtins.concatMap
+              (system: map (check: { inherit system check; }) (builtins.attrNames checks.${system}))
+              [ "x86_64-linux" "aarch64-linux" ]')
+          echo "$checks"
+          test "$checks" != "[]" || { echo "no checks found; an empty matrix must not report green" >&2; exit 1; }
+          echo "checks=$checks" >> "$GITHUB_OUTPUT"
+
+  check:
+    # One leg per check and system, on its own runner: failures point straight at
+    # one check, and the VM tests do not compete with each other for CPU.
+    name: ${{ matrix.check }} (${{ matrix.system }})
+    needs: [discover]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover.outputs.checks) }}
+    runs-on: ${{ matrix.system == 'aarch64-linux' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use candidate flake
+        if: inputs.flake-artifact != ''
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ inputs.flake-artifact }}
+          path: nix-utils
+
+      - uses: ./.github/actions/nix
+
+      - name: Build ${{ matrix.check }}
+        env:
+          SYSTEM: ${{ matrix.system }}
+          CHECK: ${{ matrix.check }}
+        # One retry on aarch64 only, because the reason for it IS the system: the
+        # VM tests run emulated there, and emulation can lose a timing race the
+        # same test wins with KVM. x86 gets none, so a failure there stays a
+        # failure. A retry really re-runs: Nix does not cache failed builds.
+        run: |
+          attempts=1
+          if [ "$SYSTEM" = aarch64-linux ]; then attempts=2; fi
+          for attempt in $(seq "$attempts"); do
+            if nix build -L --no-link "./nix-utils#checks.$SYSTEM.$CHECK"; then
+              if [ "$attempt" -gt 1 ]; then
+                echo "::warning::FLAKY: $CHECK ($SYSTEM) passed on attempt $attempt of $attempts"
+              fi
+              exit 0
+            fi
+            echo "::warning::$CHECK ($SYSTEM) failed on attempt $attempt of $attempts"
+          done
+          exit 1

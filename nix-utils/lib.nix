@@ -1,6 +1,6 @@
 # All nix-utils build logic. Takes the package sets explicitly with NO defaults,
 # so a caller that forgets one gets an eval error rather than silently fetching a
-# channel. The only place channels are fetched is the thin ./default.nix wrapper.
+# channel. The only place package sets come from is ./flake.nix.
 #
 # `skip` is a list of program names to drop from the env (instead of commenting
 # out their imports). Unknown names error (typo guard). Filtering is lazy: a

@@ -1,0 +1,50 @@
+name: Nix with KVM
+description: >
+  Disk and Nix setup shared by every job that builds the nix-utils flake.
+  One place, so no two jobs can drift apart in how they run the same checks.
+
+runs:
+  using: composite
+  steps:
+    - name: Reclaim disk space
+      shell: bash
+      run: |
+        # Every leg builds the full scripts-env (chromium, libreoffice, ...) and the
+        # VM tests install it into a NixOS closure; the runner's guaranteed free
+        # space is small. Drop preinstalled toolchains this repo never uses.
+        # `|| true`: a path missing from the image is not fatal.
+        sudo rm -rf \
+          /usr/local/lib/android \
+          /usr/share/dotnet \
+          /opt/ghc \
+          /usr/local/.ghcup \
+          /usr/share/swift \
+          /usr/local/share/boost \
+          /opt/hostedtoolcache \
+          || true
+        sudo docker image prune --all --force || true
+        df -h /
+
+    - name: Install Nix
+      uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      with:
+        # Opens /dev/kvm to the build user where the runner has it (x86). The
+        # arm64 runners have none: there the action reports "KVM is not
+        # available" and the VM tests run emulated (dropKvm in nix-utils/tests/default.nix).
+        enable_kvm: true
+        extra_nix_config: |
+          experimental-features = nix-command flakes
+
+    - name: Add swap
+      shell: bash
+      # A safety net, not a speed fix: a leg that spikes past the runner's RAM
+      # should slow down rather than be OOM-killed into what reads as a flaky
+      # test. Same on every leg, so no leg's memory silently differs.
+      run: |
+        swapon --show || true
+        sudo fallocate -l 8G /mnt/ci-swapfile
+        sudo chmod 600 /mnt/ci-swapfile
+        sudo mkswap /mnt/ci-swapfile
+        sudo swapon /mnt/ci-swapfile
+        swapon --show
+        free -h

@@ -5,8 +5,10 @@
 let
 	launcher = import ../launcher.nix { inherit pkgs; };
 	chromiumTarget = "${pkgs.ungoogled-chromium}/bin/chromium";
+	# nixGLIntel is the plain Mesa wrapper (Intel and AMD). Not auto.nixGLDefault:
+	# its nvidia detection reads builtins.currentTime, which flakes reject.
 	wrappedChromium = pkgs.writeShellScript "chromium-with-nixgl" ''
-		exec ${nixgl.auto.nixGLDefault}/bin/nixGL ${chromiumTarget} "$@"
+		exec ${nixgl.nixGLIntel}/bin/nixGLIntel ${chromiumTarget} "$@"
 	'';
 	target = if nixgl == null then chromiumTarget else "${wrappedChromium}";
 	sandbox_restrictions = {

@@ -1,10 +1,10 @@
 # Dotfiles-specific test entry: assembles a NixOS test image (a user plus the
 # sandboxed tools the cases need) and runs the generic harness (./lib.nix) against
 # it. Inputs are required (no fetchTarball) so this never fetches a channel —
-# ../default.nix supplies them.
+# ../flake.nix supplies them and exposes every test as a flake check.
 #
-#   nix-build nix-utils -A tests.sandbox        # all lightweight cases (one VM)
-#   nix-build nix-utils -A tests.<isolated>     # an isolated case
+#   nix build ./nix-utils#checks.x86_64-linux.sandbox       # all lightweight cases (one VM)
+#   nix build ./nix-utils#checks.x86_64-linux.<isolated>    # an isolated case
 #
 # An external repo testing the sandbox against its OWN configuration imports
 # ./lib.nix directly with its machine + user instead of going through this file.
@@ -12,7 +12,7 @@
   pkgs,
   unstable,
   nixgl ? null,
-  # The full scripts-env (all sandboxed tools). ../default.nix passes its already
+  # The full scripts-env (all sandboxed tools). ../flake.nix passes its already
   # built one; the default builds it (nixgl=null) for standalone use. Installed on
   # the tester so the tools-smoke case can launch every tool.
   fullEnv ? import ../lib.nix { inherit pkgs unstable nixgl; },

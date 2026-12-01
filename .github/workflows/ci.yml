@@ -3,49 +3,117 @@ name: CI
 on:
   push:
   pull_request:
+    # Defaults plus ready_for_review, so marking a draft PR ready starts a
+    # fresh run whose payload has draft=false and can reach the automerge job
+    # (a run started while draft keeps draft=true in its frozen payload).
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
+# Read-only token by default; only the automerge job elevates.
+permissions:
+  contents: read
+
 jobs:
-  build:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  automerge:
+    # DIY auto-merge: the default branch has no branch protection (so the flake
+    # update can push to it with the plain GITHUB_TOKEN), which also disables
+    # GitHub's native auto-merge. `needs` gives the same semantics: this job only
+    # runs when every check passed. Draft = "don't auto-merge yet": the payload
+    # flag below only skips runs that *started* draft, so the merge step re-reads
+    # it live (see the frozen-payload note on the triggers above). Owner-only so
+    # fork PRs (read-only token anyway) are never merged unreviewed.
+    needs: [checks]
+    if: >
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    # Serialize merges: if several PRs go green at once, they merge one at a
+    # time and each later one re-checks the base branch (and correctly fails if
+    # it moved).
+    concurrency:
+      group: automerge
+    permissions:
+      contents: write
+      pull-requests: write
+
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@v32
-        with:
-          enable_kvm: true
-
-      - name: Build
-        run: nix-build nix-utils
-
-  build-arm:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Reclaim disk space
+      - name: Merge PR (only if it matches what CI tested)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          # SHAs the test merge ref was built from. Comparing against them
+          # before merging closes the CI-ran-against-stale-code races:
+          # BASE_SHA guards the base branch moving under us, --match-head-commit
+          # guards a push to the PR branch after tests started (checked
+          # atomically by the merge API itself).
+          #
+          # The two races are not equally bad. A push to the PR branch also
+          # starts a fresh CI run whose own automerge does the merge, so this
+          # run has nothing left to do: notice + exit 0, no red run, no email.
+          # The base moving is different -- nothing re-triggers CI for this PR,
+          # so it stays a hard error asking for a rebase.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          sudo rm -rf \
-            /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-            /usr/share/swift /usr/local/share/boost /opt/hostedtoolcache || true
-          sudo docker image prune --all --force || true
-          df -h
+          # Live PR facts in one call. All three can change after the run was
+          # triggered, and the job-level `if` only sees the frozen payload, so
+          # draft has to be re-read here or converting a ready PR to draft
+          # mid-run would still merge it. Assigned (not `read < <(gh ...)`)
+          # because under `bash -e` a failed command substitution aborts the
+          # step, while process substitution would swallow an API error into an
+          # empty state and read as a skip.
+          pr=$(gh pr view "$PR" --repo "$REPO" \
+            --json state,isDraft,headRefOid --jq '[.state, .isDraft, .headRefOid] | @tsv')
+          IFS=$'\t' read -r state is_draft current_head <<<"$pr"
 
-      - name: Install Nix
-        uses: cachix/install-nix-action@v32
-        with:
-          enable_kvm: true
+          # Everything that means "this run has nothing left to do" comes
+          # first, so an intentional draft/close never mails the red
+          # base-moved error below.
+          if [ "$state" != "OPEN" ]; then
+            echo "::notice::skipping automerge: PR #$PR is $state (already handled elsewhere)"
+            exit 0
+          fi
 
-      - name: Add swap
-        run: |
-          sudo fallocate -l 8G /mnt/ci-swapfile
-          sudo chmod 600 /mnt/ci-swapfile
-          sudo mkswap /mnt/ci-swapfile
-          sudo swapon /mnt/ci-swapfile
-          free -h
+          if [ "$is_draft" = true ]; then
+            echo "::notice::skipping automerge: PR #$PR was converted to draft after CI started; mark it ready for review to re-run CI and merge"
+            exit 0
+          fi
 
-      - name: Build (aarch64 - runs the VM sandbox tests under tcg)
-        run: nix-build nix-utils
+          # Cheap up-front check for the common case, so the usual path does
+          # not depend on GitHub's error wording. --match-head-commit below
+          # still covers the narrow window between this check and the merge.
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "::notice::skipping automerge: PR #$PR was pushed after CI started ($HEAD_SHA -> $current_head); the run for the new head will merge it"
+            exit 0
+          fi
+
+          current_base=$(gh api "repos/$REPO/branches/$BASE_REF" --jq .commit.sha)
+          if [ "$current_base" != "$BASE_SHA" ]; then
+            echo "::error::$BASE_REF moved since CI ran ($BASE_SHA -> $current_base); update the PR branch to re-run CI against current $BASE_REF"
+            exit 1
+          fi
+
+          if out=$(gh pr merge "$PR" --rebase --repo "$REPO" --match-head-commit "$HEAD_SHA" 2>&1); then
+            echo "$out"
+            exit 0
+          fi
+          echo "$out"
+          if grep -qF 'Head branch was modified' <<<"$out"; then
+            echo "::notice::skipping automerge: PR #$PR was pushed after CI started (head no longer $HEAD_SHA); the run for the new head will merge it"
+            exit 0
+          fi
+          # Drafted in the window between the check above and the merge. GitHub
+          # refuses to merge drafts, so nothing landed; re-read the flag rather
+          # than matching the error text, which is a generic "not mergeable".
+          if [ "$(gh pr view "$PR" --repo "$REPO" --json isDraft --jq .isDraft)" = true ]; then
+            echo "::notice::skipping automerge: PR #$PR became a draft while merging; mark it ready for review to re-run CI and merge"
+            exit 0
+          fi
+          exit 1
