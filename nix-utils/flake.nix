@@ -4,7 +4,7 @@
   # The ONLY place package sets come from; ./lib.nix and ./tests take them as
   # explicit arguments. Bumped nightly by .github/workflows/update-flake.yml.
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
     # Imported as plain Nix (default.nix), not as a flake: its flake only adds its
     # own nixpkgs + flake-utils inputs on top of the same file.
