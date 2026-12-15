@@ -25,17 +25,35 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
+fn open_log_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
 #[derive(Clone)]
 struct JsonLogger {
-    file: Arc<Mutex<File>>,
+    path: Arc<Path>,
+    /// `None` until the file is first opened; see [`JsonLogger::lazy`].
+    file: Arc<Mutex<Option<File>>>,
 }
 
 impl JsonLogger {
+    /// Creates the file now, so an unwritable path fails at startup.
     fn new(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = open_log_file(path)?;
         Ok(Self {
-            file: Arc::new(Mutex::new(file)),
+            path: Arc::from(path),
+            file: Arc::new(Mutex::new(Some(file))),
         })
+    }
+
+    /// Defers creating the file until the first line is logged, so a
+    /// connection that never speaks (the broker's once-a-second liveness probe)
+    /// leaves no empty file behind.
+    fn lazy(path: &Path) -> Self {
+        Self {
+            path: Arc::from(path),
+            file: Arc::new(Mutex::new(None)),
+        }
     }
 
     fn log_value<T: Serialize>(&self, direction: &str, message: &T) -> io::Result<()> {
@@ -45,10 +63,14 @@ impl JsonLogger {
             "direction": direction,
             "message": message,
         });
-        let mut file = self
+        let mut slot = self
             .file
             .lock()
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "failed to lock log file"))?;
+        let file = match slot.take() {
+            Some(file) => slot.insert(file),
+            None => slot.insert(open_log_file(&self.path)?),
+        };
         serde_json::to_writer(&mut *file, &line).map_err(io::Error::other)?;
         file.write_all(b"\n")?;
         file.flush()
@@ -854,10 +876,7 @@ async fn provider_connection_task(
     stream: UnixStream,
     log_dir: PathBuf,
 ) {
-    let logger = match JsonLogger::new(&log_dir.join(format!("tool-provider-{provider_id}.log"))) {
-        Ok(logger) => logger,
-        Err(_) => return,
-    };
+    let logger = JsonLogger::lazy(&log_dir.join(format!("tool-provider-{provider_id}.log")));
     let (reader, writer) = stream.into_split();
     let (sender, receiver) = mpsc::unbounded_channel();
     state.insert_provider(provider_id, sender.clone());
