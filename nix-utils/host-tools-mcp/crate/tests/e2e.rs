@@ -378,15 +378,30 @@ fn subscriptions_listen_announces_tools_registered_before_the_stream_was_live() 
     );
 }
 
+/// The broker's liveness probe connects to every registry socket once a second
+/// and closes without sending anything. Such a connection must leave no log
+/// file behind, or the server dir fills with empty `tool-provider-*.log`s.
 #[test]
-fn provider_log_is_created_after_connect() {
+fn provider_log_is_created_on_first_message_not_on_connect() {
     let test_id = gen_test_id();
     let _test_dir = test_dir(&test_id);
     let child = ChildHarness::spawn(&test_id);
     wait_for_file(&child.socket_path());
 
-    let _provider = ProviderHarness::connect(&child.socket_path());
-    wait_for_file(&child.process_dir().join("tool-provider-1.log"));
+    // Provider 1: a silent probe, like `discover_live_servers`.
+    let probe = connect_when_listening(&child.socket_path());
+    probe
+        .shutdown(std::net::Shutdown::Both)
+        .expect("failed to shut down probe");
+    drop(probe);
+
+    // Provider 2 speaks; once it has its reply, the server has long since
+    // accepted (and handled) provider 1.
+    let mut provider = ProviderHarness::connect(&child.socket_path());
+    register_tools(&mut provider, 1, &[tool_definition("ping")]);
+
+    assert!(child.process_dir().join("tool-provider-2.log").exists());
+    assert!(!child.process_dir().join("tool-provider-1.log").exists());
 }
 
 #[test]
