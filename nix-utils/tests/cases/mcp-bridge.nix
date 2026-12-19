@@ -1,7 +1,7 @@
 # Machinery case: the host-tools-mcp bridge across the sandbox boundary.
 #
-# host-tools-mcp is an MCP server spawned INSIDE a sandbox; mcp-register /
-# mcp-register-prefix run on the HOST and register a host command as an MCP tool over
+# host-tools-mcp is an MCP server spawned INSIDE a sandbox; mcp-register (shell or
+# --prefix mode) runs on the HOST and registers a host command as an MCP tool over
 # the registry UDS in /tmp/host-tools-mcp (the sandbox opts that dir rw, so the
 # in-sandbox server's socket lands in the host-shared dir). When the tool is called, the
 # command runs in the host-side provider process — a controlled escape: the sandboxed
@@ -60,7 +60,6 @@ let
   # By store path, not PATH: a machine may skip the host-tools-mcp program, and this is a
   # machinery case — it must not depend on what the machine under test installs.
   mcpRegister = "${hostTools.mcpRegisterBins}/bin/mcp-register";
-  mcpRegisterPrefix = "${hostTools.mcpRegisterBins}/bin/mcp-register-prefix";
 in
 {
   testScript = ''
@@ -138,15 +137,15 @@ in
         f"got {out_fixed!r}"
     )
 
-    # 2) prefix tool (mcp-register-prefix): caller supplies trailing args ["/etc/machine-id"].
-    out_prefix = drive("${reqPrefix}", "${mcpRegisterPrefix} cat")
+    # 2) prefix tool (mcp-register --prefix): caller supplies trailing args ["/etc/machine-id"].
+    out_prefix = drive("${reqPrefix}", "${mcpRegister} --prefix cat")
     assert host_mid in out_prefix, (
-        "mcp-register-prefix tool call (caller-supplied trailing args) must run on the "
+        "mcp-register --prefix tool call (caller-supplied trailing args) must run on the "
         f"host; got {out_prefix!r} (host {host_mid!r})"
     )
 
     # 3) Registering from inside the SANDBOXED LOGIN SHELL, which is how a real remote
-    # session does it: you ssh in and land in the sandboxed zsh. mcp-register-prefix is a
+    # session does it: you ssh in and land in the sandboxed zsh. mcp-register is a
     # raw bin (not a wrapped tool), so it runs *inside* zsh's own sandbox, and it can only
     # reach the broker socket because zsh's merged fs rules bind /tmp/host-tools-mcp —
     # a binding that reaches zsh solely through host-tools-mcp's sandbox_restrictions
@@ -156,15 +155,15 @@ in
     # Conditional on the machine shipping the register CLI: a machine that skips the
     # host-tools-mcp program has no CLI to run from its shell, so zsh legitimately has no
     # such binding. Steps 1-2 above stay unconditional — they run the bins by store path.
-    if not present("mcp-register-prefix"):
-        skip_absent("mcp-register-prefix")
+    if not present("mcp-register"):
+        skip_absent("mcp-register")
     else:
         def socket_visible_in_zsh():
             run_user("zsh -c 'test -S /tmp/host-tools-mcp/broker.sock'")
 
         out_zsh = drive(
             "${reqPrefix}",
-            "zsh -c '${mcpRegisterPrefix} cat'",
+            "zsh -c '${mcpRegister} --prefix cat'",
             after_broker_link=socket_visible_in_zsh,
         )
         assert host_mid in out_zsh, (

@@ -7,7 +7,7 @@
 #   ---------------------------------------            ---------------------------
 #   MCP client in probe-mcp-client's sandbox
 #     -> spawns host-tools-mcp (the server)
-#   broker on /tmp/host-tools-mcp/broker.sock  <--ssh -R--  mcp-register-prefix cat
+#   broker on /tmp/host-tools-mcp/broker.sock  <--ssh -R--  mcp-register --prefix cat
 #                                                           (from the remote's PATH)
 #
 # The remote node installs ONLY the host-tools-mcp program: no opencode, no claude, no
@@ -90,7 +90,7 @@ in
     # --- the remote is genuinely agent-free, and does have the register CLI ---
     remote.fail("command -v opencode")
     remote.fail("command -v claude")
-    remote.succeed("command -v mcp-register-prefix")
+    remote.succeed("command -v mcp-register")
 
     # --- markers: a tool result can only match the machine it actually ran on ---
     remote.succeed("echo ${remoteMarker} > ${markerPath}")
@@ -141,11 +141,11 @@ in
     wait_or_diag("test -S /tmp/host-tools-mcp/broker.sock", "broker.sock wait")
 
     # 3. One ssh connection reverse-forwards the broker socket to the SAME default path on
-    #    the remote, where the remote's own mcp-register-prefix finds it with no env var.
+    #    the remote, where the remote's own mcp-register finds it with no env var.
     run_user(
       "nohup ${ssh} ${sshOpts} "
       "-R /tmp/host-tools-mcp/broker.sock:/tmp/host-tools-mcp/broker.sock "
-      "${remoteUser}@remote 'mcp-register-prefix cat' "
+      "${remoteUser}@remote 'mcp-register --prefix cat' "
       ">/tmp/host-tools-mcp/prov.out 2>&1 & echo $! >/tmp/host-tools-mcp/prov.pid"
     )
 
