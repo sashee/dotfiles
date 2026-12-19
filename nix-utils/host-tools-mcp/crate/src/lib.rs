@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 pub mod broker;
 pub mod register;
 pub mod spill;
+pub mod tool_call;
 
 pub const SOCKET_NAME: &str = "registry.sock";
 const MAX_TOOL_NAME_LEN: usize = 64;
@@ -132,7 +133,81 @@ pub enum ServerToProvider {
     },
 }
 
-#[derive(Debug, Clone)]
+/// Version of the runner protocol ([`RunnerToBroker`] / [`BrokerToRunner`]).
+/// Bump it on any incompatible change: `mcp-register` and the broker must then
+/// be updated together, and a mismatch is reported instead of misbehaving.
+pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
+
+/// `mcp-register` (the runner) -> broker. The runner only executes its command
+/// and reports raw facts; the broker, on the laptop side, builds the tool
+/// definition, renders output and builds the result (see [`tool_call`]). That
+/// keeps the binary copied to remote boxes small.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum RunnerToBroker {
+    /// First message: the one command this runner executes.
+    Register {
+        version: u32,
+        command: RegisteredCommand,
+    },
+    /// One line of a plain (non-VT) call's stdout or stderr.
+    Output {
+        call_id: String,
+        stream: OutputStream,
+        line: String,
+    },
+    /// Raw bytes read from a VT call's PTY, unrendered. Sent as bytes, not text:
+    /// a read can end in the middle of a UTF-8 sequence.
+    PtyOutput { call_id: String, bytes: Vec<u8> },
+    /// The call's process ended, by itself or killed on timeout.
+    Exited {
+        call_id: String,
+        code: Option<i32>,
+        signal: Option<i32>,
+        timed_out: bool,
+    },
+    /// The call could not run at all (e.g. the program does not exist).
+    Failed { call_id: String, message: String },
+}
+
+/// Broker -> `mcp-register`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum BrokerToRunner {
+    Registered,
+    /// Registration refused (now, or later by a registry that joined): the
+    /// runner exits with this message.
+    Error { message: String },
+    /// Run the registered command. `args` are the caller's trailing arguments
+    /// (prefix mode only); the runner builds the argv itself, so the broker can
+    /// never make it run anything but its own registered command.
+    Run {
+        call_id: String,
+        args: Vec<String>,
+        timeout_ms: Option<u64>,
+        vt: bool,
+    },
+    Cancel { call_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl OutputStream {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RegisteredCommand {
     Shell { command: String },
     ArgvPrefix { argv: Vec<String> },
@@ -169,6 +244,15 @@ impl RegisteredCommand {
             ));
         }
         Ok(Self::ArgvPrefix { argv })
+    }
+
+    /// Re-apply the constructors' checks to a command that arrived over the
+    /// wire: deserialization bypasses them.
+    pub fn validated(self) -> io::Result<Self> {
+        match self {
+            Self::Shell { command } => Self::shell(command),
+            Self::ArgvPrefix { argv } => Self::argv_prefix(argv),
+        }
     }
 
     pub fn tool_name(&self) -> String {

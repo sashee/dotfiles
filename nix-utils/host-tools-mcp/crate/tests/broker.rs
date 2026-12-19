@@ -2,8 +2,8 @@
 //!
 //! These spawn the real `host-tools-mcp-broker` binary against a private TMPDIR
 //! and drive it with fake "registry" servers (the upstream/server side of the
-//! protocol) plus a fake downstream provider (what the remote `mcp-register`
-//! is). The broker's reconcile/idle timings are shrunk via env vars so the
+//! registry protocol) plus a fake downstream runner (what `mcp-register` is,
+//! speaking the runner protocol). The broker's reconcile/idle timings are shrunk via env vars so the
 //! dynamic-watch and idle-exit behaviours are testable in milliseconds.
 //!
 //! Design note: the broker is single-downstream by intent. Multiple concurrent
@@ -16,8 +16,11 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use host_tools_mcp::{ProviderToServer, RegisteredCommand, ServerToProvider};
-use serde_json::{json, Map};
+use host_tools_mcp::{
+    BrokerToRunner, OutputStream, ProviderToServer, RegisteredCommand, RunnerToBroker,
+    ServerToProvider, RUNNER_PROTOCOL_VERSION,
+};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -110,14 +113,15 @@ async fn wait_until_gone(path: &Path) {
 #[derive(Debug, PartialEq)]
 enum UpEvent {
     Registered(usize),
-    Deregistered(Vec<String>),
     Result(String),
+    /// A result with `isError: true`.
+    ErrorResult(String),
     Progress(String),
     RelayClosed,
 }
 
 enum UpCmd {
-    Call(String),
+    Call(String, Map<String, Value>),
     Cancel(String),
     Shutdown,
 }
@@ -161,7 +165,11 @@ impl Upstream {
     }
 
     fn call(&self, call_id: &str) {
-        self.cmds.send(UpCmd::Call(call_id.to_string())).unwrap();
+        self.call_with(call_id, json!({}));
+    }
+    fn call_with(&self, call_id: &str, arguments: Value) {
+        let arguments = arguments.as_object().cloned().expect("arguments must be an object");
+        self.cmds.send(UpCmd::Call(call_id.to_string(), arguments)).unwrap();
     }
     fn cancel(&self, call_id: &str) {
         self.cmds.send(UpCmd::Cancel(call_id.to_string())).unwrap();
@@ -210,22 +218,21 @@ async fn upstream_actor(
             line = lines.next_line() => {
                 let line = match line { Ok(Some(l)) => l, _ => { let _ = events.send(UpEvent::RelayClosed); return; } };
                 match serde_json::from_str::<ProviderToServer>(&line) {
-                    Ok(ProviderToServer::ToolCallResult { call_id, .. }) => { let _ = events.send(UpEvent::Result(call_id)); }
-                    Ok(ProviderToServer::ToolCallProgress { call_id, .. }) => { let _ = events.send(UpEvent::Progress(call_id)); }
-                    Ok(ProviderToServer::DeregisterTools { tools, .. }) => {
-                        let _ = events.send(UpEvent::Deregistered(tools));
-                        send(&mut writer, &ServerToProvider::Success { in_reply_to: 2 }).await;
+                    Ok(ProviderToServer::ToolCallResult { call_id, result }) => {
+                        let event = if result.is_error == Some(true) { UpEvent::ErrorResult(call_id) } else { UpEvent::Result(call_id) };
+                        let _ = events.send(event);
                     }
+                    Ok(ProviderToServer::ToolCallProgress { call_id, .. }) => { let _ = events.send(UpEvent::Progress(call_id)); }
                     Ok(ProviderToServer::RegisterTools { tools, .. }) => {
                         let _ = events.send(UpEvent::Registered(tools.len()));
                         send(&mut writer, &register_reply).await;
                     }
-                    Err(_) => {}
+                    Ok(ProviderToServer::DeregisterTools { .. }) | Err(_) => {}
                 }
             }
             cmd = cmds.recv() => match cmd {
-                Some(UpCmd::Call(call_id)) => {
-                    send(&mut writer, &ServerToProvider::CallTool { call_id, tool: "sh_c".into(), arguments: Map::new() }).await;
+                Some(UpCmd::Call(call_id, arguments)) => {
+                    send(&mut writer, &ServerToProvider::CallTool { call_id, tool: "sh_c".into(), arguments }).await;
                 }
                 Some(UpCmd::Cancel(call_id)) => {
                     send(&mut writer, &ServerToProvider::CancelCall { call_id, reason: "test".into() }).await;
@@ -236,7 +243,7 @@ async fn upstream_actor(
     }
 }
 
-// ---- fake downstream provider (what the remote mcp-register is) -------------
+// ---- fake downstream runner (what mcp-register is) --------------------------
 
 struct Downstream {
     lines: Lines<BufReader<OwnedReadHalf>>,
@@ -249,32 +256,42 @@ impl Downstream {
         Self { lines: BufReader::new(reader).lines(), writer }
     }
 
-    async fn send(&mut self, message: &ProviderToServer) {
+    async fn send<T: serde::Serialize>(&mut self, message: &T) {
         send(&mut self.writer, message).await;
     }
 
-    async fn recv(&mut self) -> ServerToProvider {
+    async fn recv(&mut self) -> BrokerToRunner {
         let line = next_line(&mut self.lines).await.expect("downstream EOF");
-        serde_json::from_str(&line).expect("bad ServerToProvider")
+        serde_json::from_str(&line).expect("bad BrokerToRunner")
     }
 
-    /// Register a prefix tool and await the Success ack; returns the tool name.
+    /// Register a prefix command and await the ack; returns the tool name.
     async fn register(&mut self, prefix: &[&str]) -> String {
-        let cmd = RegisteredCommand::argv_prefix(prefix.iter().map(|s| s.to_string()).collect())
-            .unwrap();
-        let name = cmd.tool_name();
-        self.send(&ProviderToServer::RegisterTools { id: 1, tools: vec![cmd.tool_definition()] })
+        let command = prefix_command(prefix);
+        let name = command.tool_name();
+        self.send(&RunnerToBroker::Register { version: RUNNER_PROTOCOL_VERSION, command })
             .await;
         match self.recv().await {
-            ServerToProvider::Success { .. } => name,
-            other => panic!("expected Success, got {other:?}"),
+            BrokerToRunner::Registered => name,
+            other => panic!("expected Registered, got {other:?}"),
+        }
+    }
+
+    /// Await a `Run` and return its call id.
+    async fn recv_run(&mut self) -> String {
+        match self.recv().await {
+            BrokerToRunner::Run { call_id, .. } => call_id,
+            other => panic!("expected Run, got {other:?}"),
         }
     }
 }
 
-fn dummy_result() -> rmcp::model::CallToolResult {
-    serde_json::from_value(json!({ "content": [{ "type": "text", "text": "ok" }], "isError": false }))
-        .unwrap()
+fn prefix_command(prefix: &[&str]) -> RegisteredCommand {
+    RegisteredCommand::argv_prefix(prefix.iter().map(|s| s.to_string()).collect()).unwrap()
+}
+
+fn exited(call_id: String) -> RunnerToBroker {
+    RunnerToBroker::Exited { call_id, code: Some(0), signal: None, timed_out: false }
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -296,17 +313,16 @@ async fn fans_out_and_routes_call_results_back() {
     assert_eq!(u0.next().await, UpEvent::Registered(1));
     assert_eq!(u1.next().await, UpEvent::Registered(1));
 
-    // u0 issues a call -> broker forwards it to the downstream (translated id).
-    u0.call("u0-call-1");
+    // u0 issues a call -> the broker asks the runner to run it (translated id).
+    u0.call_with("u0-call-1", json!({ "args": ["echo hi"], "timeoutMs": 9 }));
     let front_id = match down.recv().await {
-        ServerToProvider::CallTool { call_id, tool, .. } => {
-            assert_eq!(tool, "sh_c");
+        BrokerToRunner::Run { call_id, args, timeout_ms, vt } => {
+            assert_eq!((args, timeout_ms, vt), (vec!["echo hi".to_string()], Some(9), false));
             call_id
         }
-        other => panic!("expected CallTool, got {other:?}"),
+        other => panic!("expected Run, got {other:?}"),
     };
-    down.send(&ProviderToServer::ToolCallResult { call_id: front_id, result: dummy_result() })
-        .await;
+    down.send(&exited(front_id)).await;
 
     // Result routed back to u0 under ITS own call_id.
     assert_eq!(u0.next().await, UpEvent::Result("u0-call-1".to_string()));
@@ -354,12 +370,8 @@ async fn drops_relay_when_registry_disappears() {
     // u1 goes away; the broker must keep serving u0.
     u1.shutdown();
     u0.call("after-removal");
-    let front_id = match down.recv().await {
-        ServerToProvider::CallTool { call_id, .. } => call_id,
-        other => panic!("expected CallTool, got {other:?}"),
-    };
-    down.send(&ProviderToServer::ToolCallResult { call_id: front_id, result: dummy_result() })
-        .await;
+    let front_id = down.recv_run().await;
+    down.send(&exited(front_id)).await;
     assert_eq!(u0.next().await, UpEvent::Result("after-removal".to_string()));
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -391,7 +403,7 @@ async fn downstream_disconnect_closes_upstream_relays() {
 }
 
 #[tokio::test]
-async fn deregister_propagates_to_registries() {
+async fn registry_loss_cancels_its_calls_on_the_runner() {
     let tmp = unique_tmpdir();
     let root = tmp.join("host-tools-mcp");
     let mut u0 = Upstream::start(&root, "u0");
@@ -399,16 +411,73 @@ async fn deregister_propagates_to_registries() {
     wait_for_socket(&broker_sock(&tmp)).await;
 
     let mut down = Downstream::connect(&broker_sock(&tmp)).await;
-    let tool = down.register(&["sh", "-c"]).await;
+    down.register(&["sh", "-c"]).await;
     assert_eq!(u0.next().await, UpEvent::Registered(1));
 
-    down.send(&ProviderToServer::DeregisterTools { id: 2, tools: vec![tool.clone()] })
-        .await;
+    u0.call("in-flight");
+    let front_id = down.recv_run().await;
+
+    // Nobody can receive the result any more, so the runner must stop the call.
+    u0.shutdown();
     match down.recv().await {
-        ServerToProvider::Success { .. } => {}
-        other => panic!("expected Success for deregister, got {other:?}"),
+        BrokerToRunner::Cancel { call_id } => assert_eq!(call_id, front_id),
+        other => panic!("expected Cancel, got {other:?}"),
     }
-    assert_eq!(u0.next().await, UpEvent::Deregistered(vec![tool]));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn invalid_arguments_are_answered_without_the_runner() {
+    let tmp = unique_tmpdir();
+    let root = tmp.join("host-tools-mcp");
+    let mut u0 = Upstream::start(&root, "u0");
+    let _broker = spawn_broker(&tmp, &[]);
+    wait_for_socket(&broker_sock(&tmp)).await;
+
+    let mut down = Downstream::connect(&broker_sock(&tmp)).await;
+    down.register(&["sh", "-c"]).await;
+    assert_eq!(u0.next().await, UpEvent::Registered(1));
+
+    // The fake runner never answers, so an error result can only be the broker's.
+    u0.call_with("bad", json!({ "unknown": true }));
+    assert_eq!(u0.next().await, UpEvent::ErrorResult("bad".to_string()));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn rejects_a_runner_of_another_version() {
+    let tmp = unique_tmpdir();
+    let root = tmp.join("host-tools-mcp");
+    let _u0 = Upstream::start(&root, "u0");
+    let _broker = spawn_broker(&tmp, &[]);
+    wait_for_socket(&broker_sock(&tmp)).await;
+
+    // A newer protocol version: refused with a message naming both versions.
+    let mut down = Downstream::connect(&broker_sock(&tmp)).await;
+    down.send(&RunnerToBroker::Register {
+        version: RUNNER_PROTOCOL_VERSION + 1,
+        command: prefix_command(&["sh", "-c"]),
+    })
+    .await;
+    match down.recv().await {
+        BrokerToRunner::Error { message } => {
+            assert!(message.contains("update both"), "got {message:?}")
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+
+    // An mcp-register from before the runner protocol: also refused, not ignored.
+    let mut old = Downstream::connect(&broker_sock(&tmp)).await;
+    let tool = prefix_command(&["sh", "-c"]).tool_definition();
+    old.send(&ProviderToServer::RegisterTools { id: 1, tools: vec![tool] }).await;
+    match old.recv().await {
+        BrokerToRunner::Error { message } => {
+            assert!(message.contains("same version"), "got {message:?}")
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -422,25 +491,14 @@ async fn forwards_registry_rejection_to_downstream() {
     let _broker = spawn_broker(&tmp, &[]);
     wait_for_socket(&broker_sock(&tmp)).await;
 
-    // An id distinct from the broker's own upstream ids, so the reply must be
-    // translated back rather than passed through.
-    let mut down = Downstream::connect(&broker_sock(&tmp)).await;
-    let cmd = RegisteredCommand::argv_prefix(vec!["sh".into(), "-c".into()]).unwrap();
-    down.send(&ProviderToServer::RegisterTools { id: 7, tools: vec![cmd.tool_definition()] })
-        .await;
-    assert_eq!(accepting.next().await, UpEvent::Registered(1));
-    assert_eq!(rejecting.next().await, UpEvent::Registered(1));
-
     // The broker's own ack, then the rejection; the accepting registry's ack is
     // not forwarded.
+    let mut down = Downstream::connect(&broker_sock(&tmp)).await;
+    down.register(&["sh", "-c"]).await;
+    assert_eq!(accepting.next().await, UpEvent::Registered(1));
+    assert_eq!(rejecting.next().await, UpEvent::Registered(1));
     match down.recv().await {
-        ServerToProvider::Success { in_reply_to: 7 } => {}
-        other => panic!("expected the broker's Success, got {other:?}"),
-    }
-    match down.recv().await {
-        ServerToProvider::Error { in_reply_to: 7, message } => {
-            assert_eq!(message, "tool sh_c already exists");
-        }
+        BrokerToRunner::Error { message } => assert_eq!(message, "tool sh_c already exists"),
         other => panic!("expected the registry's rejection, got {other:?}"),
     }
 
@@ -460,17 +518,13 @@ async fn forwards_progress_and_cancellation() {
     assert_eq!(u0.next().await, UpEvent::Registered(1));
 
     u0.call("call-x");
-    let front_id = match down.recv().await {
-        ServerToProvider::CallTool { call_id, .. } => call_id,
-        other => panic!("expected CallTool, got {other:?}"),
-    };
+    let front_id = down.recv_run().await;
 
-    // Progress flows downstream->upstream and keeps the mapping alive.
-    down.send(&ProviderToServer::ToolCallProgress {
+    // Output becomes progress upstream and keeps the mapping alive.
+    down.send(&RunnerToBroker::Output {
         call_id: front_id.clone(),
-        progress: 0.5,
-        total: Some(1.0),
-        message: Some("half".into()),
+        stream: OutputStream::Stdout,
+        line: "half".into(),
     })
     .await;
     assert_eq!(u0.next().await, UpEvent::Progress("call-x".to_string()));
@@ -478,8 +532,8 @@ async fn forwards_progress_and_cancellation() {
     // Cancellation flows upstream->downstream, translated to the front id.
     u0.cancel("call-x");
     match down.recv().await {
-        ServerToProvider::CancelCall { call_id, .. } => assert_eq!(call_id, front_id),
-        other => panic!("expected CancelCall, got {other:?}"),
+        BrokerToRunner::Cancel { call_id } => assert_eq!(call_id, front_id),
+        other => panic!("expected Cancel, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

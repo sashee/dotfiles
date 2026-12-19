@@ -1,37 +1,45 @@
 //! Multiplexing broker for `host-tools-mcp`.
 //!
-//! The broker is a host-side process that speaks the registry protocol on BOTH
-//! sides so a single forwarded socket can bridge a remote `mcp-register` to the
-//! variable set of real registry servers (Claude, OpenCode, ...) on the laptop:
+//! The broker is a host-side process that bridges every `mcp-register` (local,
+//! or remote over one ssh-forwarded socket) to the variable set of real
+//! registry servers (Claude, OpenCode, ...) on the laptop:
 //!
-//!   remote `mcp-register`  --(one ssh-forwarded socket)-->  broker.sock (front)
-//!   broker  --(one provider connection each)-->  /tmp/host-tools-mcp/<ts>/registry.sock (back)
+//!   `mcp-register` (runner)  --(runner protocol)-->  broker.sock (front)
+//!   broker  --(registry protocol, one provider connection each)-->  /tmp/host-tools-mcp/<ts>/registry.sock (back)
 //!
-//! - Front: the broker is the SERVER. A downstream provider (the remote
-//!   `mcp-register`) connects, registers its tools once, and serves tool calls.
-//! - Back: the broker is a PROVIDER toward every live registry, forwarding the
-//!   downstream's tools and relaying calls. A reconciler keeps the upstream set
-//!   in sync, so clients launched after the remote connects still get the tool.
+//! - Front: the broker serves a downstream runner ([`crate::RunnerToBroker`] /
+//!   [`crate::BrokerToRunner`]). The runner only executes its one command and
+//!   reports raw output; the broker does the rest on its behalf
+//!   ([`crate::tool_call`]): the tool definition, argument validation, terminal
+//!   rendering, progress and results. That keeps the runner — the binary copied
+//!   to remote boxes — small.
+//! - Back: the broker is a PROVIDER toward every live registry, registering the
+//!   runner's tool and relaying calls. A reconciler keeps the upstream set in
+//!   sync, so clients launched after the runner connects still get the tool.
+//!   When a registry goes away, the calls it issued are cancelled on the runner.
 //!
 //! Each upstream registry has its own `call_id` space, so the broker rewrites
 //! ids ([`CallRouter`]) to route a result back to the registry that issued the
-//! call. All routing state for a downstream lives in its own task (no shared
-//! mutable state); upstream relays are dumb pipes that tag messages with an
-//! upstream id.
+//! call. All routing and call state for a downstream lives in its own task (no
+//! shared mutable state); upstream relays are dumb pipes that tag messages with
+//! an upstream id.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rmcp::model::Tool;
+use rmcp::model::{CallToolResult, Tool};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
+use crate::tool_call::{failed_result, parse_arguments, CallOutput, Exit};
 use crate::{
-    debug_log, discover_live_servers, ProviderToServer, ServerToProvider, LiveServer,
+    debug_log, discover_live_servers, BrokerToRunner, LiveServer, ProgressUpdate,
+    ProviderToServer, RegisteredCommand, RunnerToBroker, ServerToProvider,
+    RUNNER_PROTOCOL_VERSION,
 };
 // `broker_socket_path` lives in the crate root (shared with mcp-register).
 pub use crate::broker_socket_path;
@@ -40,10 +48,9 @@ pub use crate::broker_socket_path;
 const DEFAULT_RECONCILE: Duration = Duration::from_secs(1);
 /// Exit after this long with zero live registries (= no clients running).
 const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(30);
-/// Request ids the broker uses toward registries, distinct so a registry's
-/// reply says which kind of request it answers.
+/// Request id of the broker's registrations toward registries, so a registry's
+/// rejection can be recognised as one.
 const UPSTREAM_REGISTER_ID: u64 = 1;
-const UPSTREAM_DEREGISTER_ID: u64 = 2;
 
 /// Read a millisecond duration from `var`, falling back to `default`. Lets tests
 /// shrink the reconcile/idle timings without waiting real seconds.
@@ -185,25 +192,30 @@ impl CallRouter {
         self.rev.get(&(upstream_id, cid_u.to_string())).cloned()
     }
 
-    /// Drop every mapping for an upstream that went away.
-    fn drop_upstream(&mut self, upstream_id: u64) {
+    /// Drop every mapping for an upstream that went away; returns the front ids
+    /// of its calls, which nobody can receive a result for any more.
+    fn drop_upstream(&mut self, upstream_id: u64) -> Vec<String> {
         let stale: Vec<String> = self
             .fwd
             .iter()
             .filter(|(_, (uid, _))| *uid == upstream_id)
             .map(|(cid_f, _)| cid_f.clone())
             .collect();
-        for cid_f in stale {
-            if let Some((uid, cid_u)) = self.fwd.remove(&cid_f) {
+        for cid_f in &stale {
+            if let Some((uid, cid_u)) = self.fwd.remove(cid_f) {
                 self.rev.remove(&(uid, cid_u));
             }
         }
+        stale
     }
 }
 
-/// A message that originated from a downstream provider connection.
+/// A message that originated from a downstream runner connection.
 enum DownstreamMsg {
-    Msg(ProviderToServer),
+    Msg(RunnerToBroker),
+    /// A line that is not a runner message, e.g. from an `mcp-register` of a
+    /// different version.
+    Garbled(String),
     Closed,
 }
 
@@ -229,14 +241,14 @@ fn frame<T: serde::Serialize>(message: &T) -> std::io::Result<Vec<u8>> {
 
 async fn send_to_downstream(
     writer: &mut OwnedWriteHalf,
-    message: &ServerToProvider,
+    message: &BrokerToRunner,
 ) -> std::io::Result<()> {
     writer.write_all(&frame(message)?).await
 }
 
-/// Read newline-delimited `ProviderToServer` frames from a downstream provider
-/// and forward them to the handler. Kept off the handler's `select!` because
-/// `read_line` is not cancellation-safe.
+/// Read newline-delimited runner frames from a downstream and forward them to
+/// the handler. Kept off the handler's `select!` because `read_line` is not
+/// cancellation-safe.
 async fn downstream_reader(reader: OwnedReadHalf, tx: mpsc::UnboundedSender<DownstreamMsg>) {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
@@ -244,13 +256,16 @@ async fn downstream_reader(reader: OwnedReadHalf, tx: mpsc::UnboundedSender<Down
         line.clear();
         match reader.read_line(&mut line).await {
             Ok(0) => break,
-            Ok(_) => match serde_json::from_str::<ProviderToServer>(line.trim_end()) {
+            Ok(_) => match serde_json::from_str::<RunnerToBroker>(line.trim_end()) {
                 Ok(message) => {
                     if tx.send(DownstreamMsg::Msg(message)).is_err() {
                         return;
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    let _ = tx.send(DownstreamMsg::Garbled(line.trim_end().to_string()));
+                    return;
+                }
             },
             Err(_) => break,
         }
@@ -318,19 +333,86 @@ async fn relay_task(
     let _ = events.send(RelayEvent::Closed { upstream_id });
 }
 
-/// Drive one downstream provider: own its routing state, fan its tools out to
-/// every live registry, and relay calls/results with id translation.
+/// Check a runner's registration: same protocol version, and a well-formed
+/// command (deserialization bypasses the constructors' checks).
+fn accept_registration(version: u32, command: RegisteredCommand) -> Result<RegisteredCommand, String> {
+    if version != RUNNER_PROTOCOL_VERSION {
+        return Err(format!(
+            "mcp-register speaks runner protocol v{version} but this broker speaks \
+             v{RUNNER_PROTOCOL_VERSION}: update both to the same version"
+        ));
+    }
+    command
+        .validated()
+        .map_err(|error| format!("invalid command: {error}"))
+}
+
+/// Send a progress update for a call to the registry that issued it.
+async fn forward_progress(
+    router: &CallRouter,
+    relays: &HashMap<u64, RelayHandle>,
+    cid_f: &str,
+    update: ProgressUpdate,
+) {
+    if let Some((upstream_id, cid_u)) = router.resolve_keep(cid_f) {
+        if let Some(relay) = relays.get(&upstream_id) {
+            let _ = relay
+                .to_upstream
+                .send(ProviderToServer::ToolCallProgress {
+                    call_id: cid_u,
+                    progress: update.progress,
+                    total: update.total,
+                    message: update.message,
+                })
+                .await;
+        }
+    }
+}
+
+/// Send a call's result to the registry that issued it, ending the call.
+async fn forward_result(
+    router: &mut CallRouter,
+    relays: &HashMap<u64, RelayHandle>,
+    cid_f: &str,
+    result: CallToolResult,
+) {
+    if let Some((upstream_id, cid_u)) = router.resolve_result(cid_f) {
+        if let Some(relay) = relays.get(&upstream_id) {
+            let _ = relay
+                .to_upstream
+                .send(ProviderToServer::ToolCallResult { call_id: cid_u, result })
+                .await;
+        }
+    }
+}
+
+/// Cancel calls whose registry went away: nobody can receive their results.
+async fn cancel_orphaned(
+    writer: &mut OwnedWriteHalf,
+    calls: &mut HashMap<String, CallOutput>,
+    orphaned: Vec<String>,
+) -> std::io::Result<()> {
+    for cid_f in orphaned {
+        if calls.remove(&cid_f).is_some() {
+            send_to_downstream(writer, &BrokerToRunner::Cancel { call_id: cid_f }).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Drive one downstream runner: own its routing and call state, fan its tool
+/// out to every live registry, run calls on it, and turn what it reports into
+/// progress and results.
 async fn handle_downstream(stream: UnixStream, reconcile_every: Duration) {
     let (reader, mut writer) = stream.into_split();
     let (down_tx, mut down_rx) = mpsc::unbounded_channel::<DownstreamMsg>();
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<RelayEvent>();
     tokio::spawn(downstream_reader(reader, down_tx));
 
-    let mut tools: Vec<Tool> = Vec::new();
-    // The downstream's id for its latest registration: a registry's rejection
-    // (possibly much later, from a late-joining registry) is reported as the
-    // reply to it.
-    let mut register_id: u64 = 0;
+    // The runner's command once registered; its tool definition derives from it.
+    let mut command: Option<RegisteredCommand> = None;
+    // Output of the calls in flight, by front id.
+    let mut calls: HashMap<String, CallOutput> = HashMap::new();
     let mut relays: HashMap<u64, RelayHandle> = HashMap::new();
     let mut dirs: HashMap<PathBuf, u64> = HashMap::new();
     let mut router = CallRouter::new();
@@ -343,74 +425,117 @@ async fn handle_downstream(stream: UnixStream, reconcile_every: Duration) {
                 let Some(down) = down else { break };
                 match down {
                     DownstreamMsg::Closed => break,
-                    DownstreamMsg::Msg(message) => match message {
-                        ProviderToServer::RegisterTools { id, tools: new_tools } => {
-                            tools = new_tools;
-                            register_id = id;
-                            if send_to_downstream(&mut writer, &ServerToProvider::Success { in_reply_to: id }).await.is_err() {
-                                break;
-                            }
-                            for relay in relays.values() {
-                                let _ = relay.to_upstream.send(ProviderToServer::RegisterTools { id: UPSTREAM_REGISTER_ID, tools: tools.clone() }).await;
-                            }
-                        }
-                        ProviderToServer::DeregisterTools { id, tools: names } => {
-                            tools.retain(|tool| !names.iter().any(|name| tool.name.as_ref() == name));
-                            if send_to_downstream(&mut writer, &ServerToProvider::Success { in_reply_to: id }).await.is_err() {
-                                break;
-                            }
-                            for relay in relays.values() {
-                                let _ = relay.to_upstream.send(ProviderToServer::DeregisterTools { id: UPSTREAM_DEREGISTER_ID, tools: names.clone() }).await;
-                            }
-                        }
-                        ProviderToServer::ToolCallResult { call_id, result } => {
-                            if let Some((upstream_id, cid_u)) = router.resolve_result(&call_id) {
-                                if let Some(relay) = relays.get(&upstream_id) {
-                                    let _ = relay.to_upstream.send(ProviderToServer::ToolCallResult { call_id: cid_u, result }).await;
-                                }
-                            }
-                        }
-                        ProviderToServer::ToolCallProgress { call_id, progress, total, message } => {
-                            if let Some((upstream_id, cid_u)) = router.resolve_keep(&call_id) {
-                                if let Some(relay) = relays.get(&upstream_id) {
-                                    let _ = relay.to_upstream.send(ProviderToServer::ToolCallProgress { call_id: cid_u, progress, total, message }).await;
-                                }
-                            }
-                        }
+                    DownstreamMsg::Garbled(line) => {
+                        let start = line.chars().take(120).collect::<String>();
+                        let message = format!(
+                            "unrecognised message from mcp-register: {start}… \
+                             (mcp-register and the broker must be the same version)"
+                        );
+                        let _ = send_to_downstream(&mut writer, &BrokerToRunner::Error { message }).await;
+                        break;
                     }
+                    DownstreamMsg::Msg(message) => match message {
+                        RunnerToBroker::Register { version, command: registered } => {
+                            match accept_registration(version, registered) {
+                                Ok(registered) => {
+                                    let tools = vec![registered.tool_definition()];
+                                    command = Some(registered);
+                                    if send_to_downstream(&mut writer, &BrokerToRunner::Registered).await.is_err() {
+                                        break;
+                                    }
+                                    for relay in relays.values() {
+                                        let _ = relay.to_upstream.send(ProviderToServer::RegisterTools { id: UPSTREAM_REGISTER_ID, tools: tools.clone() }).await;
+                                    }
+                                }
+                                Err(message) => {
+                                    let _ = send_to_downstream(&mut writer, &BrokerToRunner::Error { message }).await;
+                                    break;
+                                }
+                            }
+                        }
+                        RunnerToBroker::Output { call_id, stream, line } => {
+                            if let Some(call) = calls.get_mut(&call_id) {
+                                let update = call.line(stream, line);
+                                forward_progress(&router, &relays, &call_id, update).await;
+                            }
+                        }
+                        RunnerToBroker::PtyOutput { call_id, bytes } => {
+                            if let Some(call) = calls.get_mut(&call_id) {
+                                for update in call.pty_bytes(&bytes) {
+                                    forward_progress(&router, &relays, &call_id, update).await;
+                                }
+                            }
+                        }
+                        RunnerToBroker::Exited { call_id, code, signal, timed_out } => {
+                            if let Some(call) = calls.remove(&call_id) {
+                                let (updates, result) = call.finish(Exit { code, signal, timed_out });
+                                for update in updates {
+                                    forward_progress(&router, &relays, &call_id, update).await;
+                                }
+                                forward_result(&mut router, &relays, &call_id, result).await;
+                            }
+                        }
+                        RunnerToBroker::Failed { call_id, message } => {
+                            if calls.remove(&call_id).is_some() {
+                                forward_result(&mut router, &relays, &call_id, failed_result(message)).await;
+                            }
+                        }
+                    },
                 }
             }
             event = events_rx.recv() => {
                 let Some(event) = event else { continue };
                 match event {
                     RelayEvent::FromUpstream { upstream_id, msg } => match msg {
-                        ServerToProvider::CallTool { call_id, tool, arguments } => {
-                            let cid_f = router.register_call(upstream_id, call_id);
-                            if send_to_downstream(&mut writer, &ServerToProvider::CallTool { call_id: cid_f, tool, arguments }).await.is_err() {
-                                break;
+                        ServerToProvider::CallTool { call_id, arguments, .. } => {
+                            let params = match command.as_ref() {
+                                Some(registered) => parse_arguments(registered, &arguments),
+                                None => Err(failed_result("no tool is registered".to_string())),
+                            };
+                            match params {
+                                // Invalid arguments are answered here, without
+                                // involving the runner.
+                                Err(result) => {
+                                    if let Some(relay) = relays.get(&upstream_id) {
+                                        let _ = relay.to_upstream.send(ProviderToServer::ToolCallResult { call_id, result }).await;
+                                    }
+                                }
+                                Ok(params) => {
+                                    let cid_f = router.register_call(upstream_id, call_id);
+                                    calls.insert(cid_f.clone(), CallOutput::new(&params));
+                                    let run = BrokerToRunner::Run {
+                                        call_id: cid_f,
+                                        args: params.args,
+                                        timeout_ms: params.timeout_ms,
+                                        vt: params.vt,
+                                    };
+                                    if send_to_downstream(&mut writer, &run).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        ServerToProvider::CancelCall { call_id, reason } => {
+                        ServerToProvider::CancelCall { call_id, .. } => {
                             if let Some(cid_f) = router.cid_f_for(upstream_id, &call_id) {
-                                let _ = send_to_downstream(&mut writer, &ServerToProvider::CancelCall { call_id: cid_f, reason }).await;
+                                router.resolve_result(&cid_f);
+                                calls.remove(&cid_f);
+                                let _ = send_to_downstream(&mut writer, &BrokerToRunner::Cancel { call_id: cid_f }).await;
                             }
                         }
-                        // A registry refused the tools (e.g. the name is already
-                        // taken there), so they are not callable from that
-                        // client: tell the downstream rather than leave it
-                        // believing the registration went through.
+                        // A registry refused the tool (e.g. the name is already
+                        // taken there), so it is not callable from that client:
+                        // tell the runner rather than leave it believing the
+                        // registration went through.
                         ServerToProvider::Error { in_reply_to: UPSTREAM_REGISTER_ID, message } => {
                             debug_log(format!(
                                 "broker: registry {} rejected registration: {message}",
                                 relays.get(&upstream_id).map(|relay| relay.dir.display().to_string()).unwrap_or_default()
                             ));
-                            if send_to_downstream(&mut writer, &ServerToProvider::Error { in_reply_to: register_id, message }).await.is_err() {
+                            if send_to_downstream(&mut writer, &BrokerToRunner::Error { message }).await.is_err() {
                                 break;
                             }
                         }
-                        // Acks are not forwarded (the downstream got the broker's
-                        // own), nor are deregistration errors: nothing the
-                        // downstream relies on failed.
+                        // Acks are not forwarded (the runner got the broker's own).
                         ServerToProvider::Success { .. } | ServerToProvider::Error { .. } => {}
                     },
                     RelayEvent::Closed { upstream_id } => {
@@ -418,13 +543,20 @@ async fn handle_downstream(stream: UnixStream, reconcile_every: Duration) {
                             relay.join.abort();
                             dirs.remove(&relay.dir);
                         }
-                        router.drop_upstream(upstream_id);
+                        let orphaned = router.drop_upstream(upstream_id);
+                        if cancel_orphaned(&mut writer, &mut calls, orphaned).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
             _ = tick.tick() => {
                 let servers = discover_live_servers().unwrap_or_default();
-                reconcile(&servers, &mut dirs, &mut relays, &mut router, &mut next_upstream_id, &tools, &events_tx).await;
+                let tools = command.iter().map(RegisteredCommand::tool_definition).collect::<Vec<_>>();
+                let orphaned = reconcile(&servers, &mut dirs, &mut relays, &mut router, &mut next_upstream_id, &tools, &events_tx).await;
+                if cancel_orphaned(&mut writer, &mut calls, orphaned).await.is_err() {
+                    break;
+                }
             }
         }
     }
@@ -436,6 +568,7 @@ async fn handle_downstream(stream: UnixStream, reconcile_every: Duration) {
 }
 
 /// Add relays for newly-seen registries and drop relays for ones that vanished.
+/// Returns the front ids of the calls the vanished registries had in flight.
 async fn reconcile(
     servers: &[LiveServer],
     dirs: &mut HashMap<PathBuf, u64>,
@@ -444,7 +577,7 @@ async fn reconcile(
     next_upstream_id: &mut u64,
     tools: &[Tool],
     events_tx: &mpsc::UnboundedSender<RelayEvent>,
-) {
+) -> Vec<String> {
     let live: HashSet<&PathBuf> = servers.iter().map(|s| &s.dir).collect();
 
     for server in servers {
@@ -475,15 +608,17 @@ async fn reconcile(
         .filter(|dir| !live.contains(*dir))
         .cloned()
         .collect();
+    let mut orphaned = Vec::new();
     for dir in gone {
         if let Some(upstream_id) = dirs.remove(&dir) {
             if let Some(relay) = relays.remove(&upstream_id) {
                 relay.join.abort();
             }
-            router.drop_upstream(upstream_id);
+            orphaned.extend(router.drop_upstream(upstream_id));
             debug_log(format!("broker: relay closed for {}", dir.display()));
         }
     }
+    orphaned
 }
 
 #[cfg(test)]
@@ -519,7 +654,7 @@ mod tests {
         let mut router = CallRouter::new();
         let a = router.register_call(1, "1".into());
         let _b = router.register_call(2, "1".into());
-        router.drop_upstream(1);
+        assert_eq!(router.drop_upstream(1), vec![a.clone()], "returns the dropped calls");
         assert_eq!(router.resolve_keep(&a), None);
         assert!(router.cid_f_for(2, "1").is_some(), "other upstream untouched");
     }

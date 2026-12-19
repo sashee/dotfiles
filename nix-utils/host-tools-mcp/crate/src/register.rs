@@ -1,8 +1,13 @@
+//! The runner: what `mcp-register` does. It registers one command with the
+//! broker, runs it when the broker says so, and reports raw output and the exit
+//! (see [`crate::RunnerToBroker`]). Tool definitions, argument validation,
+//! terminal rendering and results are the broker's job ([`crate::tool_call`]),
+//! so this side stays small enough to copy onto remote boxes.
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::io::Read;
-use std::num::NonZeroU16;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command as StdCommand;
@@ -16,19 +21,16 @@ use nix::sys::signal::{kill, signal, SigHandler, Signal};
 use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::setpgid;
 use nix::unistd::Pid;
-use rmcp::model::{CallToolResult, ContentBlock};
-use serde::Deserialize;
-use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration};
 
 use crate::{
-    broker_socket_path, debug_log, live_broker_server, progress_message, LiveServer,
-    ProgressUpdate, ProviderToServer, RegisteredCommand, ServerToProvider,
+    broker_socket_path, debug_log, live_broker_server, BrokerToRunner, OutputStream,
+    RegisteredCommand, RunnerToBroker, RUNNER_PROTOCOL_VERSION,
 };
 
 /// Upper bound on how long a finished command's output may keep flowing
@@ -38,169 +40,114 @@ use crate::{
 /// returns right away.
 const EOF_FALLBACK: Duration = Duration::from_millis(2000);
 
-/// Rows and columns of the virtual screen PTY output is rendered on.
-const PTY_SCREEN_SIZE: NonZeroU16 = NonZeroU16::new(200).unwrap();
-
 pub async fn run_register(mode: RegisteredCommand) -> Result<()> {
-    debug_log(format!(
-        "starting registration for tool {}",
-        mode.tool_name()
-    ));
+    debug_log(format!("starting registration for tool {}", mode.tool_name()));
     // mcp-register only ever talks to the broker (the broker fans out to every
     // registry). Locally that's the auto-started broker; over an ssh -R forward
     // it's the remote-side broker socket — same known path either way.
-    let servers = match live_broker_server() {
-        Some(broker) => {
-            debug_log(format!(
-                "registering via broker at {}",
-                broker.socket_path.display()
-            ));
-            vec![broker]
-        }
-        None => bail!(
+    let Some(broker) = live_broker_server() else {
+        bail!(
             "no broker at {} — is a host-tools-mcp client running, or the socket forwarded?",
             broker_socket_path().display()
-        ),
+        );
     };
-
-    for server in &servers {
-        debug_log(format!("will connect to {}", server.socket_path.display()));
-    }
+    debug_log(format!("registering via broker at {}", broker.socket_path.display()));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut connections = JoinSet::new();
-    for server in servers {
-        connections.spawn(connection_task(server, mode.clone(), shutdown_rx.clone()));
-    }
-
+    let mut connection = tokio::spawn(connection_task(broker.socket_path, mode, shutdown_rx));
     tokio::select! {
-        result = async {
-            let mut saw_connection = false;
-            while let Some(joined) = connections.join_next().await {
-                saw_connection = true;
-                joined??;
-            }
-            if !saw_connection {
-                bail!("no host-tools-mcp connections were started");
-            }
-            Ok::<(), anyhow::Error>(())
-        } => result,
+        joined = &mut connection => joined?,
         signal = tokio::signal::ctrl_c() => {
             signal.context("failed to wait for ctrl-c")?;
             let _ = shutdown_tx.send(true);
-            while let Some(joined) = connections.join_next().await {
-                let _ = joined;
-            }
+            // Let the task cancel its calls: returning now would drop the
+            // runtime and abort it before the processes are killed.
+            let _ = connection.await;
             Ok(())
         }
     }
 }
 
 async fn connection_task(
-    server: LiveServer,
+    socket_path: std::path::PathBuf,
     mode: RegisteredCommand,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    debug_log(format!(
-        "connecting to {} for tool {}",
-        server.socket_path.display(),
-        mode.tool_name()
-    ));
-    let stream = UnixStream::connect(&server.socket_path)
+    let stream = UnixStream::connect(&socket_path)
         .await
-        .with_context(|| format!("failed to connect to {}", server.socket_path.display()))?;
-    debug_log(format!("connected to {}", server.socket_path.display()));
+        .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
+    debug_log(format!("connected to {}", socket_path.display()));
     let (reader, writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ProviderToServer>();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<RunnerToBroker>();
 
     let writer_task = tokio::spawn(async move {
         let mut writer = writer;
         while let Some(message) = outbound_rx.recv().await {
-            let payload = serde_json::to_vec(&message)
-                .context("failed to encode outbound provider message")?;
+            let mut payload =
+                serde_json::to_vec(&message).context("failed to encode runner message")?;
+            payload.push(b'\n');
             writer
                 .write_all(&payload)
                 .await
-                .context("failed to write provider message")?;
-            writer
-                .write_all(b"\n")
-                .await
-                .context("failed to write provider newline")?;
+                .context("failed to write runner message")?;
         }
         Ok::<(), anyhow::Error>(())
     });
 
     outbound_tx
-        .send(ProviderToServer::RegisterTools {
-            id: 1,
-            tools: vec![mode.tool_definition()],
+        .send(RunnerToBroker::Register {
+            version: RUNNER_PROTOCOL_VERSION,
+            command: mode.clone(),
         })
-        .map_err(|_| anyhow!("failed to queue register_tools message"))?;
-    debug_log(format!(
-        "queued register_tools for {} on {}",
-        mode.tool_name(),
-        server.socket_path.display()
-    ));
+        .map_err(|_| anyhow!("failed to queue the registration"))?;
 
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<RunnerEvent>();
+    // Call tasks report through `events`; forwarding them from this loop keeps
+    // `active_calls` in step with which calls are still running.
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<RunnerToBroker>();
     let mut active_calls = HashMap::<String, ActiveCall>::new();
     let mut registration_complete = false;
 
-    let cancelled_calls = loop {
+    let outcome = loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_ok() && *shutdown_rx.borrow() {
-                    break cancel_active_calls(&mut active_calls);
+                    break Ok(());
                 }
             }
             maybe_event = events_rx.recv() => {
                 let Some(event) = maybe_event else { continue; };
-                match event {
-                    RunnerEvent::Progress { call_id, update } => {
-                        let _ = outbound_tx.send(ProviderToServer::ToolCallProgress {
-                            call_id,
-                            progress: update.progress,
-                            total: update.total,
-                            message: update.message,
-                        });
-                    }
-                    RunnerEvent::Finished { call_id, result } => {
-                        active_calls.remove(&call_id);
-                        let _ = outbound_tx.send(ProviderToServer::ToolCallResult { call_id, result });
-                    }
+                if let RunnerToBroker::Exited { call_id, .. } | RunnerToBroker::Failed { call_id, .. } = &event {
+                    active_calls.remove(call_id);
                 }
+                let _ = outbound_tx.send(event);
             }
             line = read_line(&mut reader) => {
                 let Some(line) = line? else {
-                    debug_log(format!("server {} closed the connection", server.socket_path.display()));
-                    break cancel_active_calls(&mut active_calls);
+                    debug_log(format!("broker {} closed the connection", socket_path.display()));
+                    break Ok(());
                 };
-                let message = serde_json::from_str::<ServerToProvider>(&line)
-                    .context("failed to decode server message")?;
+                let message = serde_json::from_str::<BrokerToRunner>(&line).with_context(|| {
+                    format!("failed to decode broker message {line:?} (are mcp-register and the broker the same version?)")
+                })?;
                 match message {
-                    ServerToProvider::Success { in_reply_to } if in_reply_to == 1 => {
+                    BrokerToRunner::Registered => {
                         registration_complete = true;
-                        debug_log(format!(
-                            "registration completed for {} on {}",
-                            mode.tool_name(),
-                            server.socket_path.display()
-                        ));
+                        debug_log(format!("registration completed for {}", mode.tool_name()));
                     }
-                    ServerToProvider::Success { .. } => {}
-                    ServerToProvider::Error { message, .. } => bail!(message),
-                    ServerToProvider::CallTool { call_id, arguments, .. } => {
+                    BrokerToRunner::Error { message } => break Err(anyhow!(message)),
+                    BrokerToRunner::Run { call_id, args, timeout_ms, vt } => {
                         let (cancel_tx, cancel_rx) = oneshot::channel();
-                        let handle = tokio::spawn(run_command_call(
+                        let handle = tokio::spawn(run_call(
                             mode.clone(),
                             call_id.clone(),
-                            arguments,
+                            RunRequest { args, timeout_ms, vt },
                             cancel_rx,
                             events_tx.clone(),
                         ));
                         active_calls.insert(call_id, ActiveCall { cancel_tx, handle });
                     }
-                    ServerToProvider::CancelCall { call_id, .. } => {
+                    BrokerToRunner::Cancel { call_id } => {
                         if let Some(active_call) = active_calls.remove(&call_id) {
                             let _ = active_call.cancel_tx.send(());
                         }
@@ -215,24 +162,18 @@ async fn connection_task(
     // can exit (dropping the runtime and aborting them) before the signal is
     // ever sent, leaving the child running as an orphan. The terminate helpers
     // are internally bounded; the timeout only guards a stuck wait.
-    for handle in cancelled_calls {
+    for handle in cancel_active_calls(&mut active_calls) {
         let _ = timeout(Duration::from_secs(5), handle).await;
     }
 
     drop(outbound_tx);
     let _ = writer_task.await;
 
+    outcome?;
     if !registration_complete {
-        bail!(
-            "registration did not complete for {}",
-            server.socket_path.display()
-        );
+        bail!("registration did not complete for {}", socket_path.display());
     }
-
-    debug_log(format!(
-        "connection task finished cleanly for {}",
-        server.socket_path.display()
-    ));
+    debug_log("connection task finished cleanly");
     Ok(())
 }
 
@@ -241,85 +182,94 @@ struct ActiveCall {
     handle: JoinHandle<()>,
 }
 
-struct ParsedCommand {
-    program: String,
+/// One call as the broker asked for it.
+struct RunRequest {
     args: Vec<String>,
     timeout_ms: Option<u64>,
     vt: bool,
 }
 
-enum RunnerEvent {
-    Progress {
-        call_id: String,
-        update: ProgressUpdate,
-    },
-    Finished {
-        call_id: String,
-        result: CallToolResult,
-    },
+/// How the call's process ended.
+struct Outcome {
+    status: std::process::ExitStatus,
+    timed_out: bool,
 }
 
-async fn run_command_call(
+async fn run_call(
     mode: RegisteredCommand,
     call_id: String,
-    arguments: Map<String, Value>,
+    request: RunRequest,
     mut cancel_rx: oneshot::Receiver<()>,
-    events_tx: mpsc::UnboundedSender<RunnerEvent>,
+    events_tx: mpsc::UnboundedSender<RunnerToBroker>,
 ) {
-    let result =
-        run_command_call_inner(&mode, &arguments, &call_id, &mut cancel_rx, &events_tx).await;
-    if let Ok(Some(result)) = result {
-        let _ = events_tx.send(RunnerEvent::Finished { call_id, result });
-    }
+    let report = match run_call_inner(&mode, request, &call_id, &mut cancel_rx, &events_tx).await {
+        Ok(Some(outcome)) => RunnerToBroker::Exited {
+            call_id,
+            code: outcome.status.code(),
+            signal: outcome.status.signal(),
+            timed_out: outcome.timed_out,
+        },
+        // Cancelled: nobody is waiting for this call any more.
+        Ok(None) => return,
+        // Anything else (e.g. the program does not exist) must still answer
+        // the call, or the client waits until its own timeout.
+        Err(error) => {
+            eprintln!("exit: error: {error:#}");
+            RunnerToBroker::Failed {
+                call_id,
+                message: format!("{error:#}"),
+            }
+        }
+    };
+    let _ = events_tx.send(report);
 }
 
-async fn run_command_call_inner(
+async fn run_call_inner(
     mode: &RegisteredCommand,
-    arguments: &Map<String, Value>,
+    request: RunRequest,
     call_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
-    events_tx: &mpsc::UnboundedSender<RunnerEvent>,
-) -> Result<Option<CallToolResult>> {
-    let ParsedCommand {
-        program,
-        args,
-        timeout_ms,
-        vt,
-    } = match parse_command(mode, arguments) {
-        Ok(command) => command,
-        Err(result) => return Ok(Some(result)),
-    };
-
+    events_tx: &mpsc::UnboundedSender<RunnerToBroker>,
+) -> Result<Option<Outcome>> {
+    let (program, args) = command_argv(mode, request.args)?;
     eprintln!("exec: {}", format_command_for_log(&program, &args));
 
-    let output = if vt {
-        run_pty_command(&program, &args, timeout_ms, call_id, cancel_rx, events_tx).await?
+    let outcome = if request.vt {
+        run_pty_command(&program, &args, request.timeout_ms, call_id, cancel_rx, events_tx).await?
     } else {
-        run_piped_command(&program, &args, timeout_ms, call_id, cancel_rx, events_tx).await?
+        run_piped_command(&program, &args, request.timeout_ms, call_id, cancel_rx, events_tx)
+            .await?
+    };
+    let Some(outcome) = outcome else {
+        return Ok(None);
     };
 
-    if let Some(code) = output.status.code() {
+    if let Some(code) = outcome.status.code() {
         eprintln!("exit: code={code}");
-    } else if let Some(signal) = output.status.signal() {
+    } else if let Some(signal) = outcome.status.signal() {
         eprintln!("exit: signal={signal}");
     } else {
         eprintln!("exit: unknown");
     }
-
-    Ok(Some(build_result(
-        output.status,
-        output.stdout,
-        output.stderr,
-        output.timed_out,
-        timeout_ms,
-    )))
+    Ok(Some(outcome))
 }
 
-struct CommandOutput {
-    status: std::process::ExitStatus,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
+/// What to execute for a call: always this runner's own registered command.
+/// The broker only contributes the caller's trailing arguments, and only to a
+/// prefix, so it can never make the runner execute anything else.
+fn command_argv(mode: &RegisteredCommand, args: Vec<String>) -> Result<(String, Vec<String>)> {
+    match mode {
+        RegisteredCommand::Shell { command } => {
+            if !args.is_empty() {
+                bail!("the shell tool takes no arguments");
+            }
+            Ok(("sh".to_string(), vec!["-c".to_string(), command.clone()]))
+        }
+        RegisteredCommand::ArgvPrefix { argv } => {
+            let (program, fixed_args) = argv.split_first().context("empty command prefix")?;
+            Ok((program.clone(), fixed_args.iter().cloned().chain(args).collect()))
+        }
+    }
 }
 
 async fn run_piped_command(
@@ -328,8 +278,8 @@ async fn run_piped_command(
     timeout_ms: Option<u64>,
     call_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
-    events_tx: &mpsc::UnboundedSender<RunnerEvent>,
-) -> Result<CommandOutput> {
+    events_tx: &mpsc::UnboundedSender<RunnerToBroker>,
+) -> Result<Option<Outcome>> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -358,12 +308,16 @@ async fn run_piped_command(
 
     let _stdout_handle = tokio::spawn(read_output_stream(
         stdout,
-        OutputKind::Stdout,
+        OutputStream::Stdout,
         output_tx.clone(),
     ));
-    let _stderr_handle = tokio::spawn(read_output_stream(stderr, OutputKind::Stderr, output_tx));
+    let _stderr_handle = tokio::spawn(read_output_stream(
+        stderr,
+        OutputStream::Stderr,
+        output_tx,
+    ));
 
-    let execution = collect_command_output(
+    collect_command_output(
         &mut child,
         process_group_id,
         timeout_ms,
@@ -372,9 +326,7 @@ async fn run_piped_command(
         events_tx,
         &mut output_rx,
     )
-    .await?;
-
-    Ok(execution)
+    .await
 }
 
 async fn run_pty_command(
@@ -383,8 +335,8 @@ async fn run_pty_command(
     timeout_ms: Option<u64>,
     call_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
-    events_tx: &mpsc::UnboundedSender<RunnerEvent>,
-) -> Result<CommandOutput> {
+    events_tx: &mpsc::UnboundedSender<RunnerToBroker>,
+) -> Result<Option<Outcome>> {
     let pty = openpty(None, None).context("failed to allocate PTY")?;
     // Keep the PTY fds out of unrelated concurrently spawned children: a leaked
     // slave fd would hold EOF back until that child exits. The intended child
@@ -430,9 +382,6 @@ async fn run_pty_command(
         let _ = status_tx.send(wait_for_pid(child_pid));
     });
     let _output_handle = thread::spawn(move || read_pty_stream(master, output_tx));
-    let mut stdout_lines = Vec::new();
-    let mut latest_stdout = String::new();
-    let mut next_progress = 1usize;
     let mut exit_status = None;
     let mut output_closed = false;
     let mut timed_out = false;
@@ -455,20 +404,13 @@ async fn run_pty_command(
             }
             maybe_output = output_rx.recv(), if !output_closed => {
                 match maybe_output {
-                    Some(OutputEvent::Line { kind: OutputKind::Stdout, line }) => {
-                        println!("{line}");
-                        stdout_lines.push(line.clone());
-                        let _ = events_tx.send(RunnerEvent::Progress {
+                    Some(OutputEvent::Chunk(bytes)) => {
+                        let _ = events_tx.send(RunnerToBroker::PtyOutput {
                             call_id: call_id.to_string(),
-                            update: progress_message(next_progress, "stdout", &line),
+                            bytes,
                         });
-                        next_progress += 1;
                     }
-                    Some(OutputEvent::Snapshot { kind: OutputKind::Stdout, text }) => {
-                        latest_stdout = text;
-                    }
-                    Some(OutputEvent::Line { kind: OutputKind::Stderr, .. }) => {}
-                    Some(OutputEvent::Snapshot { kind: OutputKind::Stderr, .. }) => {}
+                    Some(OutputEvent::Line { .. }) => {}
                     Some(OutputEvent::Closed) | None => {
                         output_closed = true;
                     }
@@ -485,7 +427,7 @@ async fn run_pty_command(
                 let _ = terminate_process_group_and_wait(process_group_id, &mut status_rx).await;
                 eprintln!("exit: cancelled");
                 let _ = wait_handle.join();
-                return Err(anyhow!("tool call was cancelled"));
+                return Ok(None);
             }
             _ = async {
                 if let Some(sleep) = timeout_sleep.as_mut() {
@@ -501,16 +443,10 @@ async fn run_pty_command(
     }
 
     let _ = wait_handle.join();
-    Ok(CommandOutput {
+    Ok(Some(Outcome {
         status: exit_status.context("PTY child exited without status")?,
-        stdout: if latest_stdout.is_empty() {
-            stdout_lines.join("\n")
-        } else {
-            latest_stdout
-        },
-        stderr: String::new(),
         timed_out,
-    })
+    }))
 }
 
 async fn terminate_process_group_and_wait(
@@ -562,12 +498,9 @@ async fn collect_command_output(
     timeout_ms: Option<u64>,
     call_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
-    events_tx: &mpsc::UnboundedSender<RunnerEvent>,
+    events_tx: &mpsc::UnboundedSender<RunnerToBroker>,
     output_rx: &mut mpsc::UnboundedReceiver<OutputEvent>,
-) -> Result<CommandOutput> {
-    let mut stdout_lines = Vec::new();
-    let mut stderr_lines = Vec::new();
-    let mut next_progress = 1usize;
+) -> Result<Option<Outcome>> {
     let mut exit_status = None;
     // Both stdout and stderr must reach EOF before the result is built:
     // breaking on the first stream's EOF can drop the other stream's
@@ -590,28 +523,19 @@ async fn collect_command_output(
             }
             maybe_output = output_rx.recv(), if closed_streams < 2 => {
                 match maybe_output {
-                    Some(OutputEvent::Line { kind, line }) => {
-                        match kind {
-                            OutputKind::Stdout => {
-                                println!("{line}");
-                                stdout_lines.push(line.clone());
-                                let _ = events_tx.send(RunnerEvent::Progress {
-                                    call_id: call_id.to_string(),
-                                    update: progress_message(next_progress, "stdout", &line),
-                                });
-                            }
-                            OutputKind::Stderr => {
-                                eprintln!("{line}");
-                                stderr_lines.push(line.clone());
-                                let _ = events_tx.send(RunnerEvent::Progress {
-                                    call_id: call_id.to_string(),
-                                    update: progress_message(next_progress, "stderr", &line),
-                                });
-                            }
+                    Some(OutputEvent::Line { stream, line }) => {
+                        // Echo locally, so the runner's terminal shows the call.
+                        match stream {
+                            OutputStream::Stdout => println!("{line}"),
+                            OutputStream::Stderr => eprintln!("{line}"),
                         }
-                        next_progress += 1;
+                        let _ = events_tx.send(RunnerToBroker::Output {
+                            call_id: call_id.to_string(),
+                            stream,
+                            line,
+                        });
                     }
-                    Some(OutputEvent::Snapshot { .. }) => {}
+                    Some(OutputEvent::Chunk(_)) => {}
                     Some(OutputEvent::Closed) => {
                         closed_streams += 1;
                     }
@@ -630,7 +554,7 @@ async fn collect_command_output(
             _ = &mut *cancel_rx => {
                 terminate_child(child, process_group_id).await;
                 eprintln!("exit: cancelled");
-                return Err(anyhow!("tool call was cancelled"));
+                return Ok(None);
             }
             _ = async {
                 if let Some(sleep) = timeout_sleep.as_mut() {
@@ -646,135 +570,10 @@ async fn collect_command_output(
         }
     }
 
-    Ok(CommandOutput {
+    Ok(Some(Outcome {
         status: exit_status.context("child exited without status")?,
-        stdout: stdout_lines.join("\n"),
-        stderr: stderr_lines.join("\n"),
         timed_out,
-    })
-}
-
-fn parse_command(
-    mode: &RegisteredCommand,
-    arguments: &Map<String, Value>,
-) -> std::result::Result<ParsedCommand, CallToolResult> {
-    match mode {
-        RegisteredCommand::Shell { command } => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct ShellArgs {
-                #[serde(rename = "timeoutMs")]
-                timeout_ms: Option<u64>,
-                #[serde(default)]
-                vt: bool,
-            }
-
-            let parsed = serde_json::from_value::<ShellArgs>(Value::Object(arguments.clone()))
-                .map_err(|error| {
-                    CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Invalid args for shell tool: {error}"
-                    ))])
-                })?;
-            Ok(ParsedCommand {
-                program: "sh".to_string(),
-                args: vec!["-c".to_string(), command.clone()],
-                timeout_ms: parsed.timeout_ms,
-                vt: parsed.vt,
-            })
-        }
-        RegisteredCommand::ArgvPrefix { argv: prefix } => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct PrefixArgs {
-                #[serde(default)]
-                args: Vec<String>,
-                #[serde(rename = "timeoutMs")]
-                timeout_ms: Option<u64>,
-                #[serde(default)]
-                vt: bool,
-            }
-
-            let parsed = serde_json::from_value::<PrefixArgs>(Value::Object(arguments.clone()))
-                .map_err(|error| {
-                    CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Invalid args for prefix tool: {error}"
-                    ))])
-                })?;
-            let (program, fixed_args) = prefix
-                .split_first()
-                .expect("argv prefix should contain at least one element");
-            let args = fixed_args
-                .iter()
-                .cloned()
-                .chain(parsed.args)
-                .collect::<Vec<_>>();
-            Ok(ParsedCommand {
-                program: program.clone(),
-                args,
-                timeout_ms: parsed.timeout_ms,
-                vt: parsed.vt,
-            })
-        }
-    }
-}
-
-fn build_result(
-    status: std::process::ExitStatus,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-    timeout_ms: Option<u64>,
-) -> CallToolResult {
-    let mut structured = Map::new();
-    structured.insert(
-        "exitCode".to_string(),
-        if timed_out {
-            Value::Null
-        } else {
-            status.code().map_or(Value::Null, |code| Value::from(code))
-        },
-    );
-    if let Some(signal) = status.signal() {
-        structured.insert("signal".to_string(), Value::from(signal));
-    }
-    if timed_out {
-        structured.insert("timedOut".to_string(), Value::Bool(true));
-        if let Some(timeout_ms) = timeout_ms {
-            structured.insert("timedOutMs".to_string(), Value::from(timeout_ms));
-        }
-    }
-    structured.insert("stdout".to_string(), Value::from(stdout.clone()));
-    structured.insert("stderr".to_string(), Value::from(stderr.clone()));
-
-    let mut text_parts = Vec::new();
-    if !stdout.is_empty() {
-        text_parts.push(stdout);
-    }
-    if !stderr.is_empty() {
-        text_parts.push(format_stderr_text(&stderr));
-    }
-
-    let content = if text_parts.is_empty() {
-        Vec::new()
-    } else {
-        vec![ContentBlock::text(text_parts.join("\n"))]
-    };
-
-    let mut result = if timed_out || status.success() {
-        CallToolResult::structured(Value::Object(structured))
-    } else {
-        CallToolResult::structured_error(Value::Object(structured))
-    };
-    result.content = content;
-    result
-}
-
-fn format_stderr_text(stderr: &str) -> String {
-    stderr
-        .lines()
-        .map(|line| format!("stderr: {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    }))
 }
 
 fn format_command_for_log(program: &str, args: &[String]) -> String {
@@ -799,20 +598,16 @@ fn shell_escape(value: &str) -> String {
 
 #[derive(Debug)]
 enum OutputEvent {
-    Line { kind: OutputKind, line: String },
-    Snapshot { kind: OutputKind, text: String },
+    /// A line from one of a plain call's pipes.
+    Line { stream: OutputStream, line: String },
+    /// Raw bytes from a VT call's PTY.
+    Chunk(Vec<u8>),
     Closed,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum OutputKind {
-    Stdout,
-    Stderr,
 }
 
 async fn read_output_stream<T: tokio::io::AsyncRead + Unpin>(
     stream: T,
-    kind: OutputKind,
+    kind: OutputStream,
     output_tx: mpsc::UnboundedSender<OutputEvent>,
 ) {
     let mut reader = BufReader::new(stream);
@@ -825,7 +620,7 @@ async fn read_output_stream<T: tokio::io::AsyncRead + Unpin>(
             }
             Ok(_) => {
                 let _ = output_tx.send(OutputEvent::Line {
-                    kind,
+                    stream: kind,
                     line: line.trim_end_matches(['\r', '\n']).to_string(),
                 });
             }
@@ -838,37 +633,15 @@ async fn read_output_stream<T: tokio::io::AsyncRead + Unpin>(
 }
 
 fn read_pty_stream(mut master: File, output_tx: mpsc::UnboundedSender<OutputEvent>) {
-    let mut renderer = PtyRenderer::new();
     let mut buffer = [0u8; 4096];
     loop {
         match master.read(&mut buffer) {
             Ok(0) => {
-                let (lines, snapshot) = renderer.finish();
-                for line in lines {
-                    let _ = output_tx.send(OutputEvent::Line {
-                        kind: OutputKind::Stdout,
-                        line,
-                    });
-                }
-                let _ = output_tx.send(OutputEvent::Snapshot {
-                    kind: OutputKind::Stdout,
-                    text: snapshot,
-                });
                 let _ = output_tx.send(OutputEvent::Closed);
                 break;
             }
             Ok(read) => {
-                let (lines, snapshot) = renderer.feed(&buffer[..read]);
-                for line in lines {
-                    let _ = output_tx.send(OutputEvent::Line {
-                        kind: OutputKind::Stdout,
-                        line,
-                    });
-                }
-                let _ = output_tx.send(OutputEvent::Snapshot {
-                    kind: OutputKind::Stdout,
-                    text: snapshot,
-                });
+                let _ = output_tx.send(OutputEvent::Chunk(buffer[..read].to_vec()));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
@@ -877,67 +650,6 @@ fn read_pty_stream(mut master: File, output_tx: mpsc::UnboundedSender<OutputEven
             }
         }
     }
-}
-
-struct PtyRenderer {
-    parser: vt100::Parser,
-    last_lines: Vec<String>,
-}
-
-impl PtyRenderer {
-    fn new() -> Self {
-        Self {
-            parser: vt100::Parser::new(PTY_SCREEN_SIZE, PTY_SCREEN_SIZE, 5000),
-            last_lines: Vec::new(),
-        }
-    }
-
-    fn feed(&mut self, bytes: &[u8]) -> (Vec<String>, String) {
-        self.parser.process(bytes);
-        let next_lines = rendered_screen_lines(self.parser.screen());
-        let changed = diff_rendered_lines(&self.last_lines, &next_lines);
-        let snapshot = next_lines.join("\n");
-        self.last_lines = next_lines;
-        (changed, snapshot)
-    }
-
-    fn finish(&mut self) -> (Vec<String>, String) {
-        let next_lines = rendered_screen_lines(self.parser.screen());
-        let changed = diff_rendered_lines(&self.last_lines, &next_lines);
-        let snapshot = next_lines.join("\n");
-        self.last_lines = next_lines;
-        (changed, snapshot)
-    }
-}
-
-fn rendered_screen_lines(screen: &vt100::Screen) -> Vec<String> {
-    let (rows, cols) = screen.size();
-    let mut lines = screen
-        .rows(0, cols.get())
-        .take(usize::from(rows.get()))
-        .map(|line| line.trim_end().to_string())
-        .collect::<Vec<_>>();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines
-}
-
-fn diff_rendered_lines(previous: &[String], next: &[String]) -> Vec<String> {
-    let mut changed = Vec::new();
-    let max_len = previous.len().max(next.len());
-    for index in 0..max_len {
-        let before = previous.get(index);
-        let after = next.get(index);
-        if before != after {
-            if let Some(after) = after {
-                if !after.is_empty() {
-                    changed.push(after.clone());
-                }
-            }
-        }
-    }
-    changed
 }
 
 async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<String>> {
@@ -988,10 +700,35 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    async fn run_pty_script(script: &str) -> CommandOutput {
+    /// What a call reported, gathered from the events it sent.
+    struct Collected {
+        outcome: Outcome,
+        stdout: String,
+        stderr: String,
+    }
+
+    fn collect(outcome: Outcome, mut events_rx: mpsc::UnboundedReceiver<RunnerToBroker>) -> Collected {
+        let (mut stdout, mut stderr, mut pty) = (Vec::new(), Vec::new(), Vec::new());
+        while let Ok(event) = events_rx.try_recv() {
+            match event {
+                RunnerToBroker::Output { stream: OutputStream::Stdout, line, .. } => stdout.push(line),
+                RunnerToBroker::Output { stream: OutputStream::Stderr, line, .. } => stderr.push(line),
+                RunnerToBroker::PtyOutput { bytes, .. } => pty.extend(bytes),
+                _ => {}
+            }
+        }
+        let stdout = if pty.is_empty() {
+            stdout.join("\n")
+        } else {
+            String::from_utf8_lossy(&pty).into_owned()
+        };
+        Collected { outcome, stdout, stderr: stderr.join("\n") }
+    }
+
+    async fn run_pty_script(script: &str) -> Collected {
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
-        let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        run_pty_command(
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let outcome = run_pty_command(
             "sh",
             &["-c".to_string(), script.to_string()],
             None,
@@ -1001,6 +738,8 @@ mod tests {
         )
         .await
         .expect("pty command should run")
+        .expect("pty command was not cancelled");
+        collect(outcome, events_rx)
     }
 
     // Regression for the mcp-bridge CI flake: output that reaches the PTY reader
@@ -1010,7 +749,7 @@ mod tests {
     #[tokio::test]
     async fn pty_output_arriving_after_child_exit_is_captured() {
         let output = run_pty_script("(sleep 0.3; echo late-line) &").await;
-        assert!(output.status.success());
+        assert!(output.outcome.status.success());
         assert!(
             output.stdout.contains("late-line"),
             "output written after the child exited must be captured, got {:?}",
@@ -1040,7 +779,7 @@ mod tests {
         let started = Instant::now();
         let output = run_pty_script("echo hi; sleep 10 &").await;
         let elapsed = started.elapsed();
-        assert!(output.status.success());
+        assert!(output.outcome.status.success());
         assert!(output.stdout.contains("hi"));
         assert!(
             elapsed >= EOF_FALLBACK,
@@ -1052,10 +791,10 @@ mod tests {
         );
     }
 
-    async fn run_piped_script(script: &str) -> CommandOutput {
+    async fn run_piped_script(script: &str) -> Collected {
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
-        let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        run_piped_command(
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let outcome = run_piped_command(
             "sh",
             &["-c".to_string(), script.to_string()],
             None,
@@ -1065,6 +804,8 @@ mod tests {
         )
         .await
         .expect("piped command should run")
+        .expect("piped command was not cancelled");
+        collect(outcome, events_rx)
     }
 
     // Regression: with two independent pipes, EOF on one stream while the
@@ -1076,7 +817,7 @@ mod tests {
     async fn piped_stderr_arriving_after_stdout_eof_is_captured() {
         let output =
             run_piped_script("( sleep 0.2; exec >&-; sleep 0.3; echo late-err >&2 ) &").await;
-        assert!(output.status.success());
+        assert!(output.outcome.status.success());
         assert!(
             output.stderr.contains("late-err"),
             "stderr written after stdout closed must be captured, got {:?}",
@@ -1106,7 +847,7 @@ mod tests {
         let started = Instant::now();
         let output = run_piped_script("echo hi; sleep 10 &").await;
         let elapsed = started.elapsed();
-        assert!(output.status.success());
+        assert!(output.outcome.status.success());
         assert!(output.stdout.contains("hi"));
         assert!(
             elapsed >= EOF_FALLBACK,
@@ -1115,6 +856,24 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(8),
             "the fallback must bound the wait (took {elapsed:?})"
+        );
+    }
+
+    // The broker only ever contributes trailing arguments to a prefix: a shell
+    // command runs exactly as registered and refuses extra arguments.
+    #[test]
+    fn argv_is_built_from_the_registered_command_only() {
+        let shell = RegisteredCommand::shell("echo a && echo b".into()).unwrap();
+        assert_eq!(
+            command_argv(&shell, Vec::new()).unwrap(),
+            ("sh".to_string(), vec!["-c".to_string(), "echo a && echo b".to_string()])
+        );
+        assert!(command_argv(&shell, vec!["; rm -rf /".into()]).is_err());
+
+        let prefix = RegisteredCommand::argv_prefix(vec!["git".into(), "log".into()]).unwrap();
+        assert_eq!(
+            command_argv(&prefix, vec!["-n".into(), "1".into()]).unwrap(),
+            ("git".to_string(), vec!["log".to_string(), "-n".to_string(), "1".to_string()])
         );
     }
 }

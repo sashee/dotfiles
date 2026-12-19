@@ -60,6 +60,7 @@ let
   # By store path, not PATH: a machine may skip the host-tools-mcp program, and this is a
   # machinery case — it must not depend on what the machine under test installs.
   mcpRegister = "${hostTools.mcpRegisterBins}/bin/mcp-register";
+  brokerBin = "${hostTools.mcpRegisterBins}/bin/host-tools-mcp-broker";
 in
 {
   testScript = ''
@@ -73,7 +74,7 @@ in
         f"sandbox should fake machine-id (host={host_mid!r} sandbox={sandbox_mid!r})"
     )
 
-    def drive(req, provider, after_broker_link=None):
+    def drive(req, provider, after_broker_up=None):
         run_user("rm -rf /tmp/host-tools-mcp; mkdir -p /tmp/host-tools-mcp")
         run_user("cp " + req + " /tmp/host-tools-mcp/req.json")
         # Start the MCP client INSIDE the probe's sandbox (it spawns host-tools-mcp).
@@ -96,15 +97,19 @@ in
                 f"mcp client exited (rc={rc}) before creating registry.sock; "
                 f"err={run_user('cat /tmp/host-tools-mcp/err 2>/dev/null; true')!r}"
             )
-        # mcp-register is broker-only and connects to broker_socket_path()
-        # (/tmp/host-tools-mcp/broker.sock). No broker here, so symlink that path to
-        # the server's registry socket — mcp-register then registers straight to it.
-        run_user("ln -sf \"$(ls /tmp/host-tools-mcp/*/registry.sock | head -1)\" /tmp/host-tools-mcp/broker.sock")
+        # mcp-register only talks to the broker (/tmp/host-tools-mcp/broker.sock), which
+        # does the laptop-side half of every call (tool definition, rendering, results),
+        # so start the real one. It finds the server's registry socket on its own.
+        run_user(
+            "nohup ${brokerBin} >/tmp/host-tools-mcp/broker.out 2>&1 "
+            "& echo $! >/tmp/host-tools-mcp/broker.pid"
+        )
+        wait_or_diag("test -S /tmp/host-tools-mcp/broker.sock", "broker.sock wait")
         # A caller-supplied precondition on the socket, checked before the provider starts
         # so a failure reports itself instead of surfacing as a provider that never
         # registers (which would only show up as a wait_or_diag timeout much later).
-        if after_broker_link is not None:
-            after_broker_link()
+        if after_broker_up is not None:
+            after_broker_up()
         # Start the host-side provider: registers a host command and serves calls.
         run_user(
             "nohup " + provider + " >/tmp/host-tools-mcp/prov.out 2>&1 "
@@ -123,6 +128,7 @@ in
                 f"mcp client failed: rc={rc} out={out!r} err={err!r} prov={prov!r}"
             )
         run_user("kill $(cat /tmp/host-tools-mcp/prov.pid) 2>/dev/null; true")
+        run_user("kill $(cat /tmp/host-tools-mcp/broker.pid) 2>/dev/null; true")
         return out
 
     # 1) shell tool (mcp-register): command read from stdin, run via `sh -c` on the
@@ -164,7 +170,7 @@ in
         out_zsh = drive(
             "${reqPrefix}",
             "zsh -c '${mcpRegister} --prefix cat'",
-            after_broker_link=socket_visible_in_zsh,
+            after_broker_up=socket_visible_in_zsh,
         )
         assert host_mid in out_zsh, (
             "a register run from inside the sandboxed login shell must still reach the broker "

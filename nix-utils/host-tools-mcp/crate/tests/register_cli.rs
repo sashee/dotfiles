@@ -52,24 +52,6 @@ fn test_log_root(test_id: &str) -> PathBuf {
     )
 }
 
-/// Make the test's running host-tools-mcp server reachable at the broker socket
-/// path `mcp-register` connects to (it's broker-only): find the connectable
-/// `registry.sock` under the test TMPDIR and symlink the broker path to it.
-/// No-op when there's no live server (e.g. the "no broker" test).
-fn link_test_server(test_id: &str) {
-    let link = test_log_root(test_id).join("broker.sock"); // == broker_socket_path() with TMPDIR=tmp
-    let Ok(entries) = fs::read_dir(test_log_root(test_id)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let sock = entry.path().join("registry.sock");
-        if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            let _ = fs::remove_file(&link);
-            std::os::unix::fs::symlink(&sock, &link).expect("symlink test server to broker path");
-            return;
-        }
-    }
-}
 
 struct TestDir {
     tmpdir: PathBuf,
@@ -196,6 +178,9 @@ struct RegisterCli {
     child: Child,
     stderr_rx: Receiver<String>,
     stderr_handle: Option<JoinHandle<()>>,
+    /// The broker between this CLI and the test's server, when the CLI started
+    /// one (`shell`/`prefix`); declared after `child` so it outlives the CLI.
+    broker: Option<BrokerProc>,
 }
 
 impl RegisterCli {
@@ -247,20 +232,26 @@ impl RegisterCli {
             child,
             stderr_rx,
             stderr_handle: Some(stderr_handle),
+            broker: None,
         }
     }
 
-    // mcp-register is broker-only, so point it at the test's server by symlinking
-    // the server's registry.sock to the broker path mcp-register looks up. No-op
-    // when there's no live server (the "no broker" test).
+    // mcp-register only talks to a broker, which does the laptop-side half of
+    // every call (tool definition, rendering, results), so run the production
+    // path: a real broker in front of the test's server.
     fn shell(command: &str, test_id: &str) -> Self {
-        link_test_server(test_id);
-        Self::spawn_with_stdin(env!("CARGO_BIN_EXE_mcp-register"), &[], Some(command), test_id)
+        let broker = BrokerProc::start(test_id);
+        let mut cli =
+            Self::spawn_with_stdin(env!("CARGO_BIN_EXE_mcp-register"), &[], Some(command), test_id);
+        cli.broker = Some(broker);
+        cli
     }
 
     fn prefix(args: &[String], test_id: &str) -> Self {
-        link_test_server(test_id);
-        Self::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix_argv(args), test_id)
+        let broker = BrokerProc::start(test_id);
+        let mut cli = Self::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix_argv(args), test_id);
+        cli.broker = Some(broker);
+        cli
     }
 
     fn pid(&self) -> u32 {
@@ -649,6 +640,32 @@ fn prefix_cli_forwards_args_to_command_prefix() {
             "stdout": "install app.apk",
             "stderr": ""
         })
+    );
+}
+
+// A command that cannot be started must still answer the call: dropping the
+// error left the client waiting until its own timeout.
+#[test]
+fn prefix_cli_spawn_failure_returns_an_error_result() {
+    let test_id = gen_test_id();
+    let _test_dir = test_dir(&test_id);
+    let mut server = ChildHarness::host_tools_mcp(&test_id);
+    wait_for_file(&server.socket_path());
+    initialize_client(&mut server);
+
+    let missing = temp_test_dir(&test_id).join("missing-program");
+    let _cli = RegisterCli::prefix(&[missing.to_string_lossy().to_string()], &test_id);
+
+    wait_for_tools(&mut server, &["missing_program"]);
+    call_tool(&mut server, 2, "missing_program", json!({ "args": ["x"] }));
+    let response = server.recv_matching(EXTENDED_TIMEOUT, |message| message["id"] == json!(2));
+    assert_eq!(response["result"]["isError"], json!(true), "got {response}");
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("failed to spawn") && text.contains("missing-program"),
+        "expected the spawn error in the result, got {text:?}"
     );
 }
 
@@ -1562,8 +1579,13 @@ fn register_cli_fails_cleanly_when_no_broker_is_running() {
         "no-server.sh",
         "#!/bin/sh\nset -eu\nprintf 'unused\\n'\n",
     );
-    // No server (so link_test_server is a no-op) and no broker -> mcp-register bails.
-    let mut cli = RegisterCli::shell(&script.to_string_lossy(), &test_id);
+    // No server and no broker -> mcp-register bails.
+    let mut cli = RegisterCli::spawn_with_stdin(
+        env!("CARGO_BIN_EXE_mcp-register"),
+        &[],
+        Some(&script.to_string_lossy()),
+        &test_id,
+    );
 
     let status = cli.wait();
     assert!(!status.success());
@@ -1580,10 +1602,17 @@ impl BrokerProc {
     fn spawn(test_id: &str) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_host-tools-mcp-broker"))
             .env("TMPDIR", test_tmpdir(test_id))
-            .env("HOST_TOOLS_MCP_BROKER_RECONCILE_MS", "100")
+            .env("HOST_TOOLS_MCP_BROKER_RECONCILE_MS", "50")
             .spawn()
             .expect("failed to spawn broker");
         Self { child }
+    }
+
+    /// Spawn and wait until it accepts connections.
+    fn start(test_id: &str) -> Self {
+        let broker = Self::spawn(test_id);
+        wait_for_file(&test_log_root(test_id).join("broker.sock"));
+        broker
     }
 }
 
