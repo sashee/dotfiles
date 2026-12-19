@@ -260,7 +260,7 @@ impl RegisterCli {
 
     fn prefix(args: &[String], test_id: &str) -> Self {
         link_test_server(test_id);
-        Self::spawn(env!("CARGO_BIN_EXE_mcp-register-prefix"), args, test_id)
+        Self::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix_argv(args), test_id)
     }
 
     fn pid(&self) -> u32 {
@@ -292,6 +292,13 @@ impl RegisterCli {
     fn collect_stderr(&self) -> Vec<String> {
         self.stderr_rx.try_iter().collect()
     }
+}
+
+/// `mcp-register` argv that registers `prefix` as an argv prefix.
+fn prefix_argv(prefix: &[String]) -> Vec<String> {
+    std::iter::once("--prefix".to_string())
+        .chain(prefix.iter().cloned())
+        .collect()
 }
 
 impl Drop for RegisterCli {
@@ -399,9 +406,46 @@ fn register_cli_rejects_argv_command() {
     let status = cli.wait();
     assert!(!status.success());
     let stderr = cli.collect_stderr().join("\n");
+    // A bare argument must not silently become a prefix (that would let the caller
+    // append arguments); the error points at the explicit flag instead.
     assert!(
-        stderr.contains("takes no arguments"),
-        "expected an argv-rejection error, got {stderr:?}"
+        stderr.contains("unexpected argument \"echo\"") && stderr.contains("--prefix"),
+        "expected an argv-rejection error mentioning --prefix, got {stderr:?}"
+    );
+}
+
+#[test]
+fn register_cli_prefix_flag_requires_a_command() {
+    let test_id = gen_test_id();
+    let _test_dir = test_dir(&test_id);
+    let mut cli = RegisterCli::spawn(
+        env!("CARGO_BIN_EXE_mcp-register"),
+        &["--prefix".to_string()],
+        &test_id,
+    );
+
+    let status = cli.wait();
+    assert!(!status.success());
+    let stderr = cli.collect_stderr().join("\n");
+    assert!(
+        stderr.contains("--prefix needs a command"),
+        "expected a missing-prefix error, got {stderr:?}"
+    );
+}
+
+#[test]
+fn register_cli_help_prints_usage() {
+    let output = Command::new(env!("CARGO_BIN_EXE_mcp-register"))
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run mcp-register --help");
+
+    assert!(output.status.success(), "--help must exit 0: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("mcp-register --prefix <command>"),
+        "expected usage on stdout, got {stdout:?}"
     );
 }
 
@@ -1553,7 +1597,7 @@ impl Drop for BrokerProc {
 #[test]
 fn broker_bridges_register_cli_to_server() {
     // Full production-shape path: real server + real broker + real
-    // mcp-register-prefix. mcp-register finds the broker at its known socket path
+    // mcp-register --prefix. mcp-register finds the broker at its known socket path
     // (broker_socket_path under the shared TMPDIR); the broker fans out to the
     // server. A tools/call on the server must run the command through the broker
     // and round-trip the output. Uses the raw `spawn` (not shell/prefix) so the
@@ -1569,8 +1613,8 @@ fn broker_bridges_register_cli_to_server() {
     wait_for_file(&broker_sock);
 
     let _cli = RegisterCli::spawn(
-        env!("CARGO_BIN_EXE_mcp-register-prefix"),
-        &["sh".to_string(), "-c".to_string()],
+        env!("CARGO_BIN_EXE_mcp-register"),
+        &prefix_argv(&["sh".to_string(), "-c".to_string()]),
         &test_id,
     );
 
@@ -1585,7 +1629,7 @@ fn broker_bridges_register_cli_to_server() {
 
 #[test]
 fn duplicate_registration_through_broker_fails_the_second_cli() {
-    // Two mcp-register-prefix processes with the same prefix (differing only in
+    // Two mcp-register --prefix processes with the same prefix (differing only in
     // environment, which is not part of the tool name) map to one tool name. The
     // server rejects the second; the broker must surface that so the second CLI
     // exits with the error instead of idling as a tool that never gets called.
@@ -1598,12 +1642,12 @@ fn duplicate_registration_through_broker_fails_the_second_cli() {
     let _broker = BrokerProc::spawn(&test_id);
     wait_for_file(&test_log_root(&test_id).join("broker.sock"));
 
-    let prefix = ["sh".to_string(), "-c".to_string()];
-    let _first = RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register-prefix"), &prefix, &test_id);
+    let prefix = prefix_argv(&["sh".to_string(), "-c".to_string()]);
+    let _first = RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix, &test_id);
     wait_for_tools(&mut server, &["sh_c"]);
 
     let mut second =
-        RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register-prefix"), &prefix, &test_id);
+        RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix, &test_id);
     second.recv_stderr_matching(EXTENDED_TIMEOUT, |line| line.contains("tool sh_c already exists"));
     assert!(!second.wait().success(), "the rejected CLI must exit non-zero");
 

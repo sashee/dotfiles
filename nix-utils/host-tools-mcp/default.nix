@@ -3,7 +3,7 @@
 # broker auto-start cmd.
 #
 # This is deliberately NOT part of opencode/claude, even though they're its main
-# consumers. mcp-register/-prefix are the registration channel into a remote box: you
+# consumers. mcp-register is the registration channel into a remote box: you
 # ssh in and register host commands as MCP tools. A headless box therefore needs these
 # CLIs but has no use for an agent, and while these bins rode on opencode's `scripts`
 # it had to install opencode to get them (see hosts/rpi5 in the nixos-test repo).
@@ -77,7 +77,6 @@ let
 	mcpRegisterBins = pkgs.runCommand "mcp-register-bins" {} ''
 		mkdir -p "$out/bin"
 		ln -s "${hostToolsMcp}/bin/mcp-register" "$out/bin/mcp-register"
-		ln -s "${hostToolsMcp}/bin/mcp-register-prefix" "$out/bin/mcp-register-prefix"
 		ln -s "${brokerBinPath}" "$out/bin/host-tools-mcp-broker"
 		ln -s "${sshRpi}/bin/ssh-rpi" "$out/bin/ssh-rpi"
 	'';
@@ -88,7 +87,7 @@ let
 	brokerEnsureCmd = "${pkgs.util-linux}/bin/setsid -f ${brokerBinPath} --ensure >/dev/null 2>&1 || true";
 in
 {
-	# The bins this program contributes to the env: mcp-register, mcp-register-prefix,
+	# The bins this program contributes to the env: mcp-register,
 	# host-tools-mcp-broker, ssh-rpi. Previously appended to opencode's and claude's
 	# scripts, which is what tied the registration CLIs to having an agent installed.
 	scripts = [ mcpRegisterBins ];
