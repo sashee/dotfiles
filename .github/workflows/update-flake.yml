@@ -3,9 +3,12 @@ name: Update flake
 # Nightly: move nix-utils' nixpkgs to the latest stable NixOS release when a new
 # one is out (see .github/scripts/nixpkgs-release.sh), otherwise to the latest
 # commit of the release it already tracks; move unstable (claude, opencode) and
-# nixGL to their latest; run every check against that; commit it to the default
-# branch if they all pass. A release switch that fails its checks stalls
-# the updates until someone fixes it -- the red run is the notice.
+# nixGL to their latest; commit that, run every check against the commit, and
+# push exactly that commit to the default branch if they all pass. The commit
+# travels between jobs as a git bundle (.github/actions/candidate), so what
+# lands is the commit that was tested, with the same id. A release switch that
+# fails its checks stalls the updates until someone fixes it -- the red run is
+# the notice.
 on:
   schedule:
     - cron: "17 1 * * *"
@@ -23,8 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.update.outputs.changed }}
-      message: ${{ steps.update.outputs.message }}
       branch: ${{ steps.branch.outputs.branch }}
+      commit: ${{ steps.commit.outputs.commit }}
 
     steps:
       - name: Only on the default branch
@@ -74,16 +77,29 @@ jobs:
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           echo "message=$message" >> "$GITHUB_OUTPUT"
 
+      - name: Commit and bundle the update
+        id: commit
+        if: steps.update.outputs.changed == 'true'
+        env:
+          MESSAGE: ${{ steps.update.outputs.message }}
+        # A local commit only (this job cannot push); the commit job pushes it
+        # once the checks pass. The bundle holds just the new commit: every
+        # job's checkout of github.sha already has its parent.
+        run: |
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "$MESSAGE" -- nix-utils/flake.nix nix-utils/flake.lock
+          git bundle create "$RUNNER_TEMP/candidate.bundle" HEAD "^$GITHUB_SHA"
+          commit=$(git rev-parse HEAD)
+          echo "candidate commit $commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
       - name: Upload candidate
         if: steps.update.outputs.changed == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: flake-candidate
-          # Stored without the nix-utils/ prefix (the paths' common ancestor is
-          # the artifact root); every download puts them back under nix-utils/.
-          path: |
-            nix-utils/flake.nix
-            nix-utils/flake.lock
+          path: ${{ runner.temp }}/candidate.bundle
           if-no-files-found: error
           retention-days: 7
 
@@ -94,7 +110,8 @@ jobs:
     if: needs.lock.outputs.changed == 'true'
     uses: ./.github/workflows/checks.yml
     with:
-      flake-artifact: flake-candidate
+      candidate-artifact: flake-candidate
+      candidate-commit: ${{ needs.lock.outputs.commit }}
 
   commit:
     # Only reached if every check passed.
@@ -105,31 +122,23 @@ jobs:
 
     steps:
       - name: Checkout
-        # The commit the checks ran against, NOT the branch's current head.
+        # The candidate's parent, NOT the branch's current head.
         # Credentials stay persisted here: this job pushes.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
-      - name: Use candidate
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - name: Use candidate commit
+        uses: ./.github/actions/candidate
         with:
-          name: flake-candidate
-          path: nix-utils
+          artifact: flake-candidate
+          commit: ${{ needs.lock.outputs.commit }}
 
-      - name: Commit and push
+      - name: Push the tested commit
         env:
-          MESSAGE: ${{ needs.lock.outputs.message }}
+          COMMIT: ${{ needs.lock.outputs.commit }}
           BRANCH: ${{ needs.lock.outputs.branch }}
-        run: |
-          if git diff --quiet -- nix-utils/flake.nix nix-utils/flake.lock; then
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add nix-utils/flake.nix nix-utils/flake.lock
-          git commit -m "$MESSAGE"
-          # Non-force push from the tested commit: rejected (non-fast-forward)
-          # if the branch moved during the run, so an untested combination never
-          # lands. The next night's run tries again from the new head.
-          git push origin "HEAD:$BRANCH"
+        # Non-force: rejected (non-fast-forward) if the branch moved during the
+        # run, so an untested combination never lands. The next night's run
+        # tries again from the new head.
+        run: git push origin "${COMMIT}:refs/heads/${BRANCH}"

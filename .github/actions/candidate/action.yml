@@ -1,0 +1,40 @@
+name: Candidate commit
+description: >
+  Check out the flake update's commit from the bundle the update-flake `lock`
+  job uploaded. Every job that tests or pushes the update gets the same commit
+  object, so the commit that lands on the default branch is the one the checks
+  built (same id, clean tree, `self.rev` set), never a re-created copy.
+
+inputs:
+  artifact:
+    description: Name of the artifact holding candidate.bundle.
+    required: true
+  commit:
+    description: The commit the bundle must hold.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download the bundle
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      with:
+        name: ${{ inputs.artifact }}
+        # Outside the checkout, so the working tree holds exactly the commit.
+        path: ${{ runner.temp }}/candidate
+
+    - name: Check out the commit
+      shell: bash
+      env:
+        BUNDLE: ${{ runner.temp }}/candidate/candidate.bundle
+        COMMIT: ${{ inputs.commit }}
+      # The bundle holds only the new commit; its parent is the commit the
+      # job checked out, which the shallow checkout has.
+      run: |
+        git fetch --no-tags "$BUNDLE" HEAD
+        git checkout --detach FETCH_HEAD
+        actual=$(git rev-parse HEAD)
+        if [ "$actual" != "$COMMIT" ]; then
+          echo "::error::the bundle holds $actual, expected $COMMIT"
+          exit 1
+        fi
