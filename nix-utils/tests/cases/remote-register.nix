@@ -1,5 +1,5 @@
 # Machinery case: registering a host command from a SECOND machine, over a real ssh
-# reverse forward, and calling it as an MCP tool from the first.
+# reverse forward set up by ssh-mcp, and calling it as an MCP tool from the first.
 #
 # This is the end-to-end of the "remote shell" design, in its real topology:
 #
@@ -7,8 +7,11 @@
 #   ---------------------------------------            ---------------------------
 #   MCP client in probe-mcp-client's sandbox
 #     -> spawns host-tools-mcp (the server)
-#   broker on /tmp/host-tools-mcp/broker.sock  <--ssh -R--  mcp-register --prefix cat
-#                                                           (from the remote's PATH)
+#   broker on /tmp/host-tools-mcp/broker.sock  <-ssh-mcp-  mcp-register --prefix cat
+#                                                          (from the remote's PATH)
+#
+# The remote's /tmp/host-tools-mcp is NOT pre-created: that's the state after a reboot
+# (/tmp is tmpfs), and ssh-mcp must create it and move the forwarded socket into it.
 #
 # The remote node installs ONLY the standalone mcp-register package: no broker, no
 # opencode, no claude, no rest-of-env. That is the configuration this channel exists for — a headless box you ssh
@@ -61,9 +64,11 @@ let
   # installing host-tools-mcp (a machine may skip it). The REMOTE side deliberately uses
   # its own PATH — that it has the CLI installed is part of what's under test.
   brokerBin = "${hostTools.mcpRegisterBins}/bin/host-tools-mcp-broker";
-  ssh = "${pkgs.openssh}/bin/ssh";
-  sshOpts = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
-    + "-o BatchMode=yes -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes";
+  sshMcp = "${hostTools.mcpRegisterBins}/bin/ssh-mcp";
+  # ssh-mcp calls the ssh on PATH (the user's own); pin one so the case doesn't depend
+  # on the machine under test having an ssh client installed.
+  sshPath = "${pkgs.openssh}/bin";
+  sshOpts = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes";
 in
 {
   isolate = true;
@@ -107,9 +112,8 @@ in
         "chown ${remoteUser}:users /home/${remoteUser}/.ssh/authorized_keys && "
         "chmod 0600 /home/${remoteUser}/.ssh/authorized_keys"
     )
-    # The broker socket is nested in host-tools-mcp/, so the remote dir must exist (and be
-    # writable by the ssh user) before `ssh -R` can bind inside it.
-    remote.succeed("mkdir -p /tmp/host-tools-mcp && chown ${remoteUser} /tmp/host-tools-mcp")
+    # The after-reboot state (see header): ssh-mcp has to create this dir itself.
+    remote.fail("test -e /tmp/host-tools-mcp")
 
     run_user("rm -rf /tmp/host-tools-mcp; mkdir -p /tmp/host-tools-mcp")
     run_user("cp ${req} /tmp/host-tools-mcp/req.json")
@@ -141,12 +145,12 @@ in
     )
     wait_or_diag("test -S /tmp/host-tools-mcp/broker.sock", "broker.sock wait")
 
-    # 3. One ssh connection reverse-forwards the broker socket to the SAME default path on
-    #    the remote, where the remote's own mcp-register finds it with no env var.
+    # 3. One ssh-mcp connection reverse-forwards the broker socket and moves it to the SAME
+    #    default path on the remote, where the remote's own mcp-register finds it with no
+    #    env var.
     run_user(
-      "nohup ${ssh} ${sshOpts} "
-      "-R /tmp/host-tools-mcp/broker.sock:/tmp/host-tools-mcp/broker.sock "
-      "${remoteUser}@remote 'mcp-register --prefix cat' "
+      "PATH=${sshPath}:$PATH nohup ${sshMcp} ${sshOpts} "
+      "${remoteUser}@remote -- mcp-register --prefix cat "
       ">/tmp/host-tools-mcp/prov.out 2>&1 & echo $! >/tmp/host-tools-mcp/prov.pid"
     )
 
