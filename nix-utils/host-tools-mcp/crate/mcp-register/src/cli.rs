@@ -53,7 +53,13 @@ fn read_command() -> Result<String> {
     Ok(input.trim().to_string())
 }
 
-#[tokio::main]
+// Single-threaded on purpose: one thread instead of one worker per core, and a
+// smaller binary, which matters on the small boxes this runs on. It works because
+// nothing blocks the runtime — the blocking `waitpid` and PTY reads run on their
+// own `std::thread`s (see `register`). Keep it that way: on this runtime a
+// blocking call in async code stalls every call (and Ctrl-C), and
+// `block_in_place` panics.
+#[tokio::main(flavor = "current_thread")]
 pub async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let mode = match parse_args(&args)? {
