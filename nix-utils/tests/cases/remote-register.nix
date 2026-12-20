@@ -10,8 +10,8 @@
 #   broker on /tmp/host-tools-mcp/broker.sock  <--ssh -R--  mcp-register --prefix cat
 #                                                           (from the remote's PATH)
 #
-# The remote node installs ONLY the host-tools-mcp program: no opencode, no claude, no
-# rest-of-env. That is the configuration this channel exists for — a headless box you ssh
+# The remote node installs ONLY the standalone mcp-register package: no broker, no
+# opencode, no claude, no rest-of-env. That is the configuration this channel exists for — a headless box you ssh
 # into to register host commands — and asserting the agents are absent is what stops this
 # test from passing for the wrong reason.
 #
@@ -76,9 +76,10 @@ in
       isNormalUser = true;
       uid = 1000;
     };
-    # ONLY the register CLIs + broker — deliberately no agent and no rest-of-env, so a
-    # pass here means the registration channel needs nothing else installed.
-    environment.systemPackages = hostTools.scripts;
+    # ONLY the standalone mcp-register (what a router/Pi installs) — deliberately no
+    # broker, no agent and no rest-of-env, so a pass here means the registration
+    # channel needs nothing else installed on the remote.
+    environment.systemPackages = [ hostTools.mcpRegister ];
     # Small workload (sshd + one Rust process): keep the two-node test inside the 4 GB Pi.
     virtualisation.memorySize = 512;
     system.stateVersion = pkgs.lib.trivial.release;

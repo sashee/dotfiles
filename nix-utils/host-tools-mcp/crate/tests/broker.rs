@@ -16,6 +16,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use host_tools_mcp::tool_call::tool_definition;
 use host_tools_mcp::{
     BrokerToRunner, OutputStream, ProviderToServer, RegisteredCommand, RunnerToBroker,
     ServerToProvider, RUNNER_PROTOCOL_VERSION,
@@ -470,7 +471,7 @@ async fn rejects_a_runner_of_another_version() {
 
     // An mcp-register from before the runner protocol: also refused, not ignored.
     let mut old = Downstream::connect(&broker_sock(&tmp)).await;
-    let tool = prefix_command(&["sh", "-c"]).tool_definition();
+    let tool = tool_definition(&prefix_command(&["sh", "-c"]));
     old.send(&ProviderToServer::RegisterTools { id: 1, tools: vec![tool] }).await;
     match old.recv().await {
         BrokerToRunner::Error { message } => {

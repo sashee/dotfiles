@@ -1,8 +1,8 @@
 //! The runner: what `mcp-register` does. It registers one command with the
 //! broker, runs it when the broker says so, and reports raw output and the exit
 //! (see [`crate::RunnerToBroker`]). Tool definitions, argument validation,
-//! terminal rendering and results are the broker's job ([`crate::tool_call`]),
-//! so this side stays small enough to copy onto remote boxes.
+//! terminal rendering and results are the broker's job (the parent crate's
+//! `tool_call`), so this side stays small enough to build on remote boxes.
 
 use std::collections::HashMap;
 use std::fs::File;

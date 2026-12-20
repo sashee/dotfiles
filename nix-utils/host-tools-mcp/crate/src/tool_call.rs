@@ -2,14 +2,89 @@
 //! arguments, turn the runner's raw output into progress updates, and build the
 //! final result. The runner (`mcp-register`) only executes and reports raw facts
 //! (see [`crate::RunnerToBroker`]), so none of this ships in the remote binary.
+//! That includes the MCP tool definition: the runner sends only its
+//! [`RegisteredCommand`], and [`tool_definition`] is built here.
 
+use std::borrow::Cow;
 use std::num::NonZeroU16;
+use std::sync::Arc;
 
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{progress_message, OutputStream, ProgressUpdate, RegisteredCommand};
+
+/// The optional parameters, shared by both variants so the two descriptions
+/// cannot drift apart. The sentence reads as an exhaustive list, so `file` has
+/// to appear here even though it is the bridge's (see [`crate::spill`]) rather
+/// than this provider's: naming only `timeoutMs` and `vt` tells the caller that
+/// those are all there is, which would steer it away from a parameter the
+/// schema does declare.
+const OPTIONAL_PARAMS: &str = "Optionally accepts `timeoutMs`, `vt` \
+(set true for TUI programs: runs in a terminal-emulated PTY and returns the \
+rendered screen, stdout and stderr combined) and `file` (set true to write the \
+result to a file and get back its path plus a preview, instead of the whole \
+output inline — use it when the output could be large).";
+
+pub fn description(command: &RegisteredCommand) -> String {
+    match command {
+        RegisteredCommand::Shell { command } => format!(
+            "Runs the fixed shell command `{command}` via `sh -c` as a plain command with separate stdout and stderr. Takes no command arguments. {OPTIONAL_PARAMS}",
+        ),
+        RegisteredCommand::ArgvPrefix { argv } => format!(
+            "Runs the fixed command prefix `{}` as a plain command with separate stdout and stderr. Accepts trailing arguments as a string array. {OPTIONAL_PARAMS}",
+            argv.join(" "),
+        ),
+    }
+}
+
+/// The MCP tool a registered command is exposed as. [`parse_arguments`] is
+/// the validating counterpart of this schema.
+pub fn tool_definition(command: &RegisteredCommand) -> Tool {
+    let schema = match command {
+        RegisteredCommand::Shell { .. } => json!({
+            "type": "object",
+            "properties": {
+                "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "vt": {
+                    "type": "boolean",
+                    "description": "Run in a terminal-emulated PTY and return the rendered screen (stdout+stderr combined). Use only for TUI/terminal-drawing programs; default false runs it as a plain command."
+                }
+            },
+            "additionalProperties": false
+        }),
+        RegisteredCommand::ArgvPrefix { .. } => json!({
+            "type": "object",
+            "properties": {
+                "args": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "vt": {
+                    "type": "boolean",
+                    "description": "Run in a terminal-emulated PTY and return the rendered screen (stdout+stderr combined). Use only for TUI/terminal-drawing programs; default false runs it as a plain command."
+                }
+            },
+            "additionalProperties": false
+        }),
+    };
+
+    let mut tool = Tool::default();
+    tool.name = Cow::Owned(command.tool_name());
+    tool.description = Some(Cow::Owned(description(command)));
+    tool.input_schema = Arc::new(
+        serde_json::from_value(schema).expect("tool schema should be a valid JSON object"),
+    );
+    tool
+}
 
 /// Rows and columns of the virtual screen PTY output is rendered on.
 const PTY_SCREEN_SIZE: NonZeroU16 = NonZeroU16::new(200).unwrap();
@@ -275,7 +350,46 @@ fn diff_rendered_lines(previous: &[String], next: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    // Pins the AI-facing contract: both tool variants accept an optional
+    // boolean `vt` and the description tells the caller when to set it.
+    #[test]
+    fn tool_definition_exposes_vt_parameter() {
+        let commands = [
+            RegisteredCommand::shell("echo hi".into()).expect("valid shell command"),
+            RegisteredCommand::argv_prefix(vec!["echo".into()]).expect("valid prefix"),
+        ];
+        for command in commands {
+            let tool = tool_definition(&command);
+            let schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
+            assert_eq!(schema["properties"]["vt"]["type"], "boolean");
+            assert_eq!(schema["additionalProperties"], false);
+            let description = tool.description.expect("tool should have a description");
+            assert!(description.contains("`vt`"), "got {description:?}");
+        }
+    }
+
+    // `file` is the other half of that contract, and the odd one: the bridge
+    // adds it to the schema on the way out (see `spill::with_file_param`), so
+    // it is named in the description here but absent from the schema below.
+    #[test]
+    fn tool_description_mentions_the_bridges_file_parameter() {
+        let commands = [
+            RegisteredCommand::shell("echo hi".into()).expect("valid shell command"),
+            RegisteredCommand::argv_prefix(vec!["echo".into()]).expect("valid prefix"),
+        ];
+        for command in commands {
+            let tool = tool_definition(&command);
+            assert!(
+                crate::spill::file_param_is_injected(&tool),
+                "the provider must not declare `file` itself, or the bridge \
+                 would treat it as the provider's own parameter and stop \
+                 injecting and stripping it"
+            );
+            let description = tool.description.expect("tool should have a description");
+            assert!(description.contains("`file`"), "got {description:?}");
+        }
+    }
 
     fn plain() -> RunParams {
         RunParams { args: Vec::new(), timeout_ms: None, vt: false }

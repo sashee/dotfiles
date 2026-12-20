@@ -63,6 +63,9 @@
         {
           inherit scripts-env;
           default = scripts-env;
+          # Just the runner, for a remote box that only registers commands:
+          #   nix build ./nix-utils#mcp-register
+          mcp-register = import ./host-tools-mcp/mcp-register.nix { inherit (args) pkgs; };
         }
       );
 

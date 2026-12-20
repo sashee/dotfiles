@@ -1,0 +1,21 @@
+# The runner half of host-tools-mcp: the `mcp-register` binary plus the wire
+# protocol it shares with the broker. Its own crate, with its own Cargo.lock, so a
+# remote box (a router, a Pi) can build just this — no rmcp, vt100 or chrono, and
+# none of the broker/server test suite. The parent crate depends on it by path and
+# re-exports the protocol types.
+[package]
+name = "mcp-register"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+nix = { version = "0.32", features = ["fs", "process", "signal", "term"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "deny"

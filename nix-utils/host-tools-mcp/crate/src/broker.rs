@@ -35,7 +35,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
-use crate::tool_call::{failed_result, parse_arguments, CallOutput, Exit};
+use crate::tool_call::{failed_result, parse_arguments, tool_definition, CallOutput, Exit};
 use crate::{
     debug_log, discover_live_servers, BrokerToRunner, LiveServer, ProgressUpdate,
     ProviderToServer, RegisteredCommand, RunnerToBroker, ServerToProvider,
@@ -438,7 +438,7 @@ async fn handle_downstream(stream: UnixStream, reconcile_every: Duration) {
                         RunnerToBroker::Register { version, command: registered } => {
                             match accept_registration(version, registered) {
                                 Ok(registered) => {
-                                    let tools = vec![registered.tool_definition()];
+                                    let tools = vec![tool_definition(&registered)];
                                     command = Some(registered);
                                     if send_to_downstream(&mut writer, &BrokerToRunner::Registered).await.is_err() {
                                         break;
@@ -552,7 +552,7 @@ async fn handle_downstream(stream: UnixStream, reconcile_every: Duration) {
             }
             _ = tick.tick() => {
                 let servers = discover_live_servers().unwrap_or_default();
-                let tools = command.iter().map(RegisteredCommand::tool_definition).collect::<Vec<_>>();
+                let tools = command.iter().map(tool_definition).collect::<Vec<_>>();
                 let orphaned = reconcile(&servers, &mut dirs, &mut relays, &mut router, &mut next_upstream_id, &tools, &events_tx).await;
                 if cancel_orphaned(&mut writer, &mut calls, orphaned).await.is_err() {
                     break;
