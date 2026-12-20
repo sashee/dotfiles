@@ -69,12 +69,19 @@ let
 	# forwards "$@", so `host-tools-mcp-broker --ensure` reaches the binary.
 	brokerBinPath = "${builtins.head brokerWrapper.scripts}/bin/host-tools-mcp-broker";
 
-	# Connect helper: ssh to the rpi with the broker socket forwarded, creating the
-	# nested socket dynamically (see ssh-rpi.sh). Plain on-PATH script, unsandboxed
-	# like mcp-register (it needs the real ssh-agent, network, TTY and ~/.ssh).
-	# dumbpipe is prepended to PATH for the ProxyCommand transport.
+	# Connect helpers. Plain on-PATH scripts, unsandboxed like mcp-register (they need
+	# the real ssh-agent, network, TTY and ~/.ssh).
+	# ssh-mcp: ssh to any host with the broker socket forwarded, creating the nested
+	# socket dynamically (see ssh-mcp.sh). Its remote-side scripts ride along as store
+	# paths; ssh-mcp sends their contents inline, so the remote needs no copy.
+	sshMcp = pkgs.writeShellScriptBin "ssh-mcp" ''
+		setup_script=${./ssh-mcp-setup.sh}
+		${builtins.readFile ./ssh-mcp.sh}
+	'';
+	# ssh-rpi: ssh-mcp to the rpi over dumbpipe (see ssh-rpi.sh). dumbpipe (the
+	# ProxyCommand transport) and ssh-mcp are prepended to PATH by store path.
 	sshRpi = pkgs.writeShellScriptBin "ssh-rpi" ''
-		export PATH=${pkgs.lib.makeBinPath [ pkgs.dumbpipe ]}:"$PATH"
+		export PATH=${pkgs.lib.makeBinPath [ pkgs.dumbpipe sshMcp ]}:"$PATH"
 		${builtins.readFile ./ssh-rpi.sh}
 	'';
 
@@ -82,6 +89,7 @@ let
 		mkdir -p "$out/bin"
 		ln -s "${mcpRegister}/bin/mcp-register" "$out/bin/mcp-register"
 		ln -s "${brokerBinPath}" "$out/bin/host-tools-mcp-broker"
+		ln -s "${sshMcp}/bin/ssh-mcp" "$out/bin/ssh-mcp"
 		ln -s "${sshRpi}/bin/ssh-rpi" "$out/bin/ssh-rpi"
 	'';
 
@@ -92,8 +100,9 @@ let
 in
 {
 	# The bins this program contributes to the env: mcp-register,
-	# host-tools-mcp-broker, ssh-rpi. Previously appended to opencode's and claude's
-	# scripts, which is what tied the registration CLIs to having an agent installed.
+	# host-tools-mcp-broker, ssh-mcp, ssh-rpi. Previously appended to opencode's and
+	# claude's scripts, which is what tied the registration CLIs to having an agent
+	# installed.
 	scripts = [ mcpRegisterBins ];
 
 	# These bins are unsandboxed (they need the real ssh-agent, network and ~/.ssh), so
