@@ -14,7 +14,9 @@
 # `mv -f` deletes any stale broker.sock before writing, so setup is idempotent and
 # self-healing — no exit-cleanup trap needed (a trap wouldn't fire on SIGKILL/power
 # loss anyway; the next connection just overwrites the leftover).
-# One ssh connection (one agent ack), no ControlMaster, no server-side config.
+# One ssh connection (one agent ack), no ControlMaster, no server-side config,
+# and no ~/.ssh/config entry: the user is set below, and since the ProxyCommand
+# carries the connection, `rpi` is never resolved — it's only the known_hosts key.
 # (mv is a same-filesystem rename; the flat path and the broker dir are both under
 # /tmp in the default setup, so this holds.)
 #
@@ -51,5 +53,5 @@ exec ssh \
 	-o "ProxyCommand=dumbpipe connect $ticket" \
 	-t \
 	"$@" \
-	rpi \
+	nixos@rpi \
 	"$remote_cmd"
