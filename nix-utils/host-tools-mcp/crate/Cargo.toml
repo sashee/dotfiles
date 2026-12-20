@@ -8,7 +8,8 @@ publish = false
 [dependencies]
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-nix = { version = "0.32", features = ["fs", "process", "signal", "term"] }
+# The runner + runner protocol, split out so remote boxes can build it alone.
+mcp-register = { path = "mcp-register" }
 rmcp = { version = "3.11", features = ["server", "macros", "schemars", "transport-async-rw"] }
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -17,6 +18,7 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "proc
 vt100 = "0.18"
 
 [dev-dependencies]
+nix = { version = "0.32", features = ["fs", "process", "signal", "term"] }
 rand = "0.10"
 
 [lints.rust]

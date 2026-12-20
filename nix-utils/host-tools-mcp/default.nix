@@ -1,6 +1,6 @@
 # The host-tools-mcp infrastructure, as a program in its own right: the Rust package
-# (server + mcp-register + broker), the host-side register/broker bin set, and the
-# broker auto-start cmd.
+# (server + broker), the standalone mcp-register (./mcp-register.nix), the host-side
+# register/broker bin set, and the broker auto-start cmd.
 #
 # This is deliberately NOT part of opencode/claude, even though they're its main
 # consumers. mcp-register is the registration channel into a remote box: you
@@ -25,6 +25,10 @@ let
 		};
 		doCheck = true;
 	};
+	# The same mcp-register a remote box builds. hostToolsMcp also has an
+	# mcp-register bin (same CLI, from the path dep), but only for its integration
+	# tests; putting this one on PATH means the laptop and the remote run one build.
+	mcpRegister = import ./mcp-register.nix { inherit pkgs; };
 	# The broker runs through the same bwrap sandbox as every other program (no
 	# special-casing): read-only root, no network, and writable only under the
 	# tmpdir that holds its socket. It's a detached singleton, so it must outlive
@@ -76,7 +80,7 @@ let
 
 	mcpRegisterBins = pkgs.runCommand "mcp-register-bins" {} ''
 		mkdir -p "$out/bin"
-		ln -s "${hostToolsMcp}/bin/mcp-register" "$out/bin/mcp-register"
+		ln -s "${mcpRegister}/bin/mcp-register" "$out/bin/mcp-register"
 		ln -s "${brokerBinPath}" "$out/bin/host-tools-mcp-broker"
 		ln -s "${sshRpi}/bin/ssh-rpi" "$out/bin/ssh-rpi"
 	'';
@@ -107,5 +111,5 @@ in
 		};
 	};
 
-	inherit hostToolsMcp mcpRegisterBins brokerEnsureCmd;
+	inherit hostToolsMcp mcpRegister mcpRegisterBins brokerEnsureCmd;
 }
