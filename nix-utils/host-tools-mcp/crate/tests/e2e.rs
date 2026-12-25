@@ -594,41 +594,93 @@ fn results_are_returned_inline_unless_file_is_requested() {
 }
 
 #[test]
-fn rejects_duplicate_tool_registration_and_duplicate_names_in_batch() {
+fn a_taken_tool_name_is_suffixed_and_both_tools_stay_callable() {
     let test_id = gen_test_id();
     let _test_dir = test_dir(&test_id);
     let mut child = ChildHarness::spawn(&test_id);
     wait_for_file(&child.socket_path());
     initialize_client(&mut child);
 
-    let mut provider_a = ProviderHarness::connect(&child.socket_path());
-    register_tools(&mut provider_a, 1, &[tool_definition("ping")]);
+    let provider_a = {
+        let mut provider = ProviderHarness::connect(&child.socket_path());
+        register_tools(&mut provider, 1, &[tool_definition("ping")]);
+        provider
+    };
+    expect_tool_list_changed(&child);
+    let mut provider_b = ProviderHarness::connect(&child.socket_path());
+    register_tools(&mut provider_b, 1, &[tool_definition("ping")]);
+    expect_tool_list_changed(&child);
+    wait_for_tools(&mut child, &["ping", "ping_2"]);
+
+    // The suffixed tool reaches the second provider, under the name it registered.
+    call_tool(&mut child, 2, tool_call_params("ping_2", "hello"));
+    let call = provider_b.recv_matching(DEFAULT_TIMEOUT, |message| message["type"] == "call_tool");
+    assert_eq!(call["tool"], json!("ping"));
+    provider_b.send(json!({
+        "type": "tool_call_result",
+        "callId": call["callId"],
+        "result": {
+            "content": [{"type": "text", "text": "from b"}],
+            "isError": false
+        }
+    }));
+    let response = child.recv_matching(DEFAULT_TIMEOUT, |message| message["id"] == json!(2));
+    assert_eq!(response["result"]["content"][0]["text"], json!("from b"));
+
+    // The first provider leaving takes only its own tool.
+    drop(provider_a);
+    wait_for_tools(&mut child, &["ping_2"]);
+
+    // The second deregisters by the name it registered, not the listed one.
+    provider_b.send(json!({
+        "type": "deregister_tools",
+        "id": 2,
+        "tools": ["ping"]
+    }));
+    let _ = provider_b.recv_matching(DEFAULT_TIMEOUT, |message| {
+        message["type"] == "success" && message["inReplyTo"] == json!(2)
+    });
+    wait_for_tools(&mut child, &[]);
+}
+
+#[test]
+fn rejects_a_provider_registering_a_name_twice() {
+    let test_id = gen_test_id();
+    let _test_dir = test_dir(&test_id);
+    let mut child = ChildHarness::spawn(&test_id);
+    wait_for_file(&child.socket_path());
+    initialize_client(&mut child);
+
+    let mut provider = ProviderHarness::connect(&child.socket_path());
+    register_tools(&mut provider, 1, &[tool_definition("ping")]);
     expect_tool_list_changed(&child);
 
-    let mut provider_b = ProviderHarness::connect(&child.socket_path());
-    provider_b.send(json!({
-        "type": "register_tools",
-        "id": 1,
-        "tools": [tool_definition("ping")]
-    }));
-    let error = provider_b.recv_matching(DEFAULT_TIMEOUT, |message| message["type"] == "error");
-    assert!(error["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("already exists"));
-
-    provider_b.send(json!({
+    provider.send(json!({
         "type": "register_tools",
         "id": 2,
-        "tools": [tool_definition("dup"), tool_definition("dup")]
+        "tools": [tool_definition("ping")]
     }));
-    let error = provider_b.recv_matching(DEFAULT_TIMEOUT, |message| {
+    let error = provider.recv_matching(DEFAULT_TIMEOUT, |message| {
         message["type"] == "error" && message["inReplyTo"] == json!(2)
     });
     assert!(error["message"]
         .as_str()
         .unwrap_or_default()
+        .contains("already registered by this provider"));
+
+    provider.send(json!({
+        "type": "register_tools",
+        "id": 3,
+        "tools": [tool_definition("dup"), tool_definition("dup")]
+    }));
+    let error = provider.recv_matching(DEFAULT_TIMEOUT, |message| {
+        message["type"] == "error" && message["inReplyTo"] == json!(3)
+    });
+    assert!(error["message"]
+        .as_str()
+        .unwrap_or_default()
         .contains("appears multiple times"));
+    wait_for_tools(&mut child, &["ping"]);
 }
 
 #[test]

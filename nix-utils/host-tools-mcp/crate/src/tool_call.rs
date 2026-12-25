@@ -267,6 +267,7 @@ fn build_result(
     structured.insert("stdout".to_string(), Value::from(stdout.clone()));
     structured.insert("stderr".to_string(), Value::from(stderr.clone()));
 
+    let failed = !exit.timed_out && exit.code != Some(0);
     let text_parts = [
         (!stdout.is_empty()).then_some(stdout),
         (!stderr.is_empty()).then(|| format_stderr_text(&stderr)),
@@ -274,19 +275,26 @@ fn build_result(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    let content = if text_parts.is_empty() {
-        Vec::new()
-    } else {
-        vec![ContentBlock::text(text_parts.join("\n"))]
-    };
+    let output_text = (!text_parts.is_empty()).then(|| text_parts.join("\n"));
+    // An error result with no text reaches the client as a bare "Unknown error".
+    let text = output_text.or_else(|| failed.then(|| failure_summary(exit)));
 
-    let mut result = if exit.timed_out || exit.code == Some(0) {
-        CallToolResult::structured(Value::Object(structured))
-    } else {
+    let mut result = if failed {
         CallToolResult::structured_error(Value::Object(structured))
+    } else {
+        CallToolResult::structured(Value::Object(structured))
     };
-    result.content = content;
+    result.content = text.into_iter().map(ContentBlock::text).collect();
     result
+}
+
+/// Why a call failed, for an error result with no output to show instead.
+fn failure_summary(exit: Exit) -> String {
+    match (exit.code, exit.signal) {
+        (_, Some(signal)) => format!("command was killed by signal {signal} and printed nothing"),
+        (Some(code), None) => format!("command exited with code {code} and printed nothing"),
+        (None, None) => "command ended without an exit status and printed nothing".to_string(),
+    }
 }
 
 fn format_stderr_text(stderr: &str) -> String {
@@ -436,6 +444,23 @@ mod tests {
             timed_out["structuredContent"],
             json!({ "exitCode": null, "signal": 15, "timedOut": true, "timedOutMs": 50,
                     "stdout": "", "stderr": "" })
+        );
+    }
+
+    // An error result with no text reaches the client as a bare "Unknown error".
+    #[test]
+    fn an_error_with_no_output_still_says_why() {
+        let (_, failed) = CallOutput::new(&plain()).finish(exited(3));
+        assert_eq!(
+            to_json(&failed)["content"][0]["text"],
+            json!("command exited with code 3 and printed nothing")
+        );
+
+        let sigpipe = Exit { code: None, signal: Some(13), timed_out: false };
+        let (_, killed) = CallOutput::new(&plain()).finish(sigpipe);
+        assert_eq!(
+            to_json(&killed)["content"][0]["text"],
+            json!("command was killed by signal 13 and printed nothing")
         );
     }
 

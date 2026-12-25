@@ -139,7 +139,7 @@ impl Upstream {
     }
 
     /// A registry that refuses every registration with `message`, as a real
-    /// one does when the tool name is already taken.
+    /// one does when a provider registers the same name twice.
     fn rejecting(root: &Path, name: &str, message: &str) -> Self {
         Self::start_replying(
             root,
@@ -488,7 +488,7 @@ async fn forwards_registry_rejection_to_downstream() {
     let tmp = unique_tmpdir();
     let root = tmp.join("host-tools-mcp");
     let mut accepting = Upstream::start(&root, "u0");
-    let mut rejecting = Upstream::rejecting(&root, "u1", "tool sh_c already exists");
+    let mut rejecting = Upstream::rejecting(&root, "u1", "tool sh_c is already registered by this provider");
     let _broker = spawn_broker(&tmp, &[]);
     wait_for_socket(&broker_sock(&tmp)).await;
 
@@ -499,7 +499,9 @@ async fn forwards_registry_rejection_to_downstream() {
     assert_eq!(accepting.next().await, UpEvent::Registered(1));
     assert_eq!(rejecting.next().await, UpEvent::Registered(1));
     match down.recv().await {
-        BrokerToRunner::Error { message } => assert_eq!(message, "tool sh_c already exists"),
+        BrokerToRunner::Error { message } => {
+            assert_eq!(message, "tool sh_c is already registered by this provider")
+        }
         other => panic!("expected the registry's rejection, got {other:?}"),
     }
 

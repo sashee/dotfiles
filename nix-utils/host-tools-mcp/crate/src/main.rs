@@ -9,7 +9,8 @@ use std::task::{Context, Poll};
 use anyhow::Result;
 use chrono::Local;
 use host_tools_mcp::{
-    create_server_dir, log_root, spill, ProviderToServer, ServerToProvider, SOCKET_NAME,
+    create_server_dir, free_tool_name, log_root, spill, ProviderToServer, ServerToProvider,
+    SOCKET_NAME,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelledNotificationParam,
@@ -240,15 +241,31 @@ impl RegistryState {
             subscriptions: self.subscriptions.values().cloned().collect(),
         }
     }
+
+    /// The listed name of the tool `provider_id` registered as `provider_name`.
+    fn listed_name(&self, provider_id: u64, provider_name: &str) -> Option<String> {
+        self.tools
+            .iter()
+            .find(|(_, registration)| {
+                registration.provider_id == provider_id
+                    && registration.provider_name == provider_name
+            })
+            .map(|(name, _)| name.clone())
+    }
 }
 
 struct ProviderConnection {
     sender: mpsc::UnboundedSender<ServerToProvider>,
+    /// Listed names (see [`RegisteredTool::provider_name`]).
     tools: BTreeSet<String>,
 }
 
 struct RegisteredTool {
     provider_id: u64,
+    /// The name the provider registered, calls arrive under and it deregisters
+    /// by. Differs from the listed name (`tool.name`) when another provider
+    /// already held it and the registry picked a suffixed one.
+    provider_name: String,
     tool: Tool,
 }
 
@@ -264,6 +281,8 @@ struct ActiveCall {
 struct StartedCall {
     call_id: String,
     provider_id: u64,
+    /// The tool's name as the provider knows it; see [`RegisteredTool::provider_name`].
+    provider_tool_name: String,
     sender: mpsc::UnboundedSender<ServerToProvider>,
     receiver: oneshot::Receiver<Result<CallToolResult, ErrorData>>,
     /// Whether `file` on this tool is the bridge's injected spill flag rather
@@ -366,16 +385,33 @@ impl SharedState {
                     "tool {name} appears multiple times in one registration"
                 ));
             }
-            if inner.tools.contains_key(&name) {
-                return Err(format!("tool {name} already exists"));
+            if inner.listed_name(provider_id, &name).is_some() {
+                return Err(format!("tool {name} is already registered by this provider"));
             }
         }
 
-        for tool in tools {
-            let name = tool.name.to_string();
-            inner
-                .tools
-                .insert(name.clone(), RegisteredTool { provider_id, tool });
+        // A name another provider holds is not an error: this one is listed
+        // under a suffixed name, so both stay callable.
+        let mut registrations = Vec::<RegisteredTool>::with_capacity(tools.len());
+        for mut tool in tools {
+            let provider_name = tool.name.to_string();
+            let name = free_tool_name(&provider_name, |candidate| {
+                inner.tools.contains_key(candidate)
+                    || registrations
+                        .iter()
+                        .any(|registration| registration.tool.name == candidate)
+            });
+            tool.name = name.into();
+            registrations.push(RegisteredTool {
+                provider_id,
+                provider_name,
+                tool,
+            });
+        }
+
+        for registration in registrations {
+            let name = registration.tool.name.to_string();
+            inner.tools.insert(name.clone(), registration);
             inner
                 .providers
                 .get_mut(&provider_id)
@@ -393,20 +429,19 @@ impl SharedState {
         names: &[String],
     ) -> Result<ListChangedTargets, String> {
         let mut inner = self.inner.lock().expect("registry lock poisoned");
-        let provider_tools = inner
-            .providers
-            .get(&provider_id)
-            .ok_or_else(|| format!("unknown provider {provider_id}"))?
-            .tools
-            .clone();
-
-        for name in names {
-            if !provider_tools.contains(name) {
-                return Err(format!(
-                    "tool {name} is not registered by provider {provider_id}"
-                ));
-            }
+        if !inner.providers.contains_key(&provider_id) {
+            return Err(format!("unknown provider {provider_id}"));
         }
+
+        // The provider deregisters by the names it registered, not the listed ones.
+        let removed_names = names
+            .iter()
+            .map(|name| {
+                inner.listed_name(provider_id, name).ok_or_else(|| {
+                    format!("tool {name} is not registered by provider {provider_id}")
+                })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
 
         let sender = inner
             .providers
@@ -414,7 +449,6 @@ impl SharedState {
             .expect("provider must exist")
             .sender
             .clone();
-        let removed_names = names.iter().cloned().collect::<BTreeSet<_>>();
         let call_ids = inner
             .active_calls
             .iter()
@@ -424,11 +458,11 @@ impl SharedState {
             .map(|(call_id, _)| call_id.clone())
             .collect::<Vec<_>>();
 
-        for name in names {
+        for name in &removed_names {
             inner.tools.remove(name);
         }
         if let Some(provider) = inner.providers.get_mut(&provider_id) {
-            for name in names {
+            for name in &removed_names {
                 provider.tools.remove(name);
             }
         }
@@ -491,6 +525,7 @@ impl SharedState {
             .get(request.name.as_ref())
             .ok_or_else(|| ErrorData::method_not_found::<rmcp::model::CallToolRequestMethod>())?;
         let provider_id = registration.provider_id;
+        let provider_tool_name = registration.provider_name.clone();
         let file_param_injected = spill::file_param_is_injected(&registration.tool);
         let sender = inner
             .providers
@@ -516,6 +551,7 @@ impl SharedState {
         Ok(StartedCall {
             call_id,
             provider_id,
+            provider_tool_name,
             sender,
             receiver,
             file_param_injected,
@@ -673,7 +709,7 @@ impl ServerHandler for HostToolsMcp {
                 started_call.file_param_injected && spill::take_file_flag(&mut arguments);
             let message = ServerToProvider::CallTool {
                 call_id: started_call.call_id.clone(),
-                tool: request.name.to_string(),
+                tool: started_call.provider_tool_name.clone(),
                 arguments,
             };
 
