@@ -12,6 +12,7 @@ thiserror = "2"
 nix = { version = "0.32", features = ["signal", "process", "user", "fs"] }
 signal-hook = "0.4"
 seccompiler = "0.5"
+landlock = "0.4"
 
 [lints.rust]
 unsafe_code = "deny"

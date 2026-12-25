@@ -104,37 +104,74 @@
 
   # Listen on an abstract-namespace unix socket named "\0<argv[2]>". Runs until
   # killed. (In Node a leading NUL in the path = the Linux abstract namespace.)
+  # Per-connection errors are ignored: a client that connects and closes at once makes
+  # the reply fail with ECONNRESET, which would otherwise crash the server.
   abstractServer = pkgs.writeText "abstractServer.js" ''
     const net = require("net");
     const name = "\0" + process.argv[2];
-    const srv = net.createServer((c) => c.end("ok\n"));
+    const srv = net.createServer((c) => { c.on("error", () => {}); c.end("ok\n"); });
     srv.on("error", (e) => { console.error("SRVERR", e.code); process.exit(1); });
     srv.listen(name, () => console.error("LISTENING"));
   '';
 
-  # Connect to the abstract socket "\0<argv[2]>". Exit 0 on connect, 1 on error.
+  # Connect to the abstract socket "\0<argv[2]>". Prints "connected" or "ERR:<code>"
+  # (EPERM = the Landlock scope, ECONNREFUSED = no such socket in this netns) and
+  # always exits 0, so a case can assert on WHY a connect failed.
   abstractConnect = pkgs.writeText "abstractConnect.js" ''
     const net = require("net");
     const name = "\0" + process.argv[2];
-    const s = net.connect(name, () => { process.stdout.write("connected\n"); s.end(); process.exit(0); });
-    s.on("error", (e) => { console.error("ERR", e.code); process.exit(1); });
-    s.setTimeout(3000, () => { console.error("TIMEOUT"); process.exit(2); });
+    const done = (s) => { process.stdout.write(s + "\n"); process.exit(0); };
+    const s = net.connect(name, () => { s.end(); done("connected"); });
+    s.on("error", (e) => done("ERR:" + e.code));
+    s.setTimeout(3000, () => done("ERR:TIMEOUT"));
   '';
 
-  # Print (one per line) the abstract-namespace sockets in this netns that are
-  # stream/seqpacket *listeners* (SO_ACCEPTON = flags & 0x10000) — i.e. connectable
-  # services. /proc/net/unix shows the network namespace's sockets.
-  auditAbstractListeners = pkgs.writeText "auditAbstractListeners.js" ''
-    const fs = require("fs");
-    const out = [];
-    for (const line of fs.readFileSync("/proc/net/unix", "utf8").split("\n").slice(1)) {
-      const f = line.trim().split(/\s+/);
-      if (f.length < 8) continue;
-      const flags = parseInt(f[3], 16);
-      const p = f[7];
-      if (p && p.startsWith("@") && (flags & 0x10000)) out.push(p);
-    }
-    process.stdout.write([...new Set(out)].sort().join("\n"));
+  # Listen on "\0<argv[2]>" and connect to it from the same process, i.e. from inside
+  # whatever sandbox runs this. Prints "connected" or "ERR:<code>".
+  abstractSelfConnect = pkgs.writeText "abstractSelfConnect.js" ''
+    const net = require("net");
+    const name = "\0" + process.argv[2];
+    const done = (s) => { process.stdout.write(s + "\n"); process.exit(0); };
+    const srv = net.createServer((c) => c.end());
+    srv.on("error", (e) => done("ERR:" + e.code));
+    srv.listen(name, () => {
+      const s = net.connect(name, () => { s.end(); done("connected"); });
+      s.on("error", (e) => done("ERR:" + e.code));
+    });
+  '';
+
+  # Audit the abstract-namespace listeners in this netns: every socket in
+  # /proc/net/unix with an @name and SO_ACCEPTON (flags & 0x10000), connect()ed with
+  # its own type (stream or seqpacket — a mismatched type fails with EPROTOTYPE before
+  # any permission check, which would hide the answer). Listing alone proves nothing:
+  # a network=true sandbox shares the host netns, so it SEES every host listener, and
+  # only the Landlock scope decides whether it can connect. Prints JSON
+  # {"listeners": [...], "reachable": [...]}; EPERM (the scope) and ECONNREFUSED
+  # (gone) count as unreachable, anything else — success, a timeout, an unexpected
+  # errno — as reachable, so the audit fails closed. connect+close sends nothing.
+  # Python, not node: node has no SOCK_SEQPACKET.
+  auditAbstractReachable = pkgs.writeText "auditAbstractReachable.py" ''
+    import errno, json, socket
+    listeners, reachable = set(), set()
+    for line in open("/proc/net/unix").read().splitlines()[1:]:
+        f = line.split()
+        if len(f) < 8 or not f[7].startswith("@") or not int(f[3], 16) & 0x10000:
+            continue
+        name = f[7]
+        listeners.add(name)
+        s = socket.socket(socket.AF_UNIX, int(f[4], 16))
+        s.settimeout(3)
+        try:
+            # /proc shows every NUL in a name as '@'; only the leading one is certain.
+            s.connect("\0" + name[1:])
+            reachable.add(name)
+        except (PermissionError, ConnectionRefusedError):
+            pass
+        except OSError as e:
+            reachable.add(name + " (" + errno.errorcode.get(e.errno, str(e)) + ")")
+        finally:
+            s.close()
+    print(json.dumps({"listeners": sorted(listeners), "reachable": sorted(reachable)}))
   '';
 
   # Walk the argv roots for unix-domain sockets and print (one per line) only the

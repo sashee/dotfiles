@@ -284,6 +284,13 @@ pub fn run(config: RunnerConfig, passthrough_args: Vec<OsString>) -> Result<i32,
 
     let signal_thread = install_signal_forwarders(proxy_pids.clone())?;
 
+    // Last step before spawning: everything started earlier (the dbus proxies, the
+    // signal thread) stays outside the Landlock domain, while bwrap and the sandbox
+    // inherit it from this thread.
+    if !config.share_abstract_sockets {
+        scope_abstract_unix_sockets()?;
+    }
+
     let mut child = cmd.spawn().map_err(|source| RunnerError::SpawnProcess {
         program: config.bwrap.bin.clone(),
         source,
@@ -313,6 +320,32 @@ pub fn run(config: RunnerConfig, passthrough_args: Vec<OsString>) -> Result<i32,
     } else {
         Ok(1)
     }
+}
+
+/// Puts the calling thread (and so every process it spawns from now on) in a Landlock
+/// domain that blocks connecting to abstract-namespace unix sockets created outside it.
+/// Abstract sockets have no filesystem path, so the mount rules can't hide them; only a
+/// separate netns (`network = false`) or this scope can. A network=true tool otherwise
+/// reaches every host listener, e.g. the X server's `@/tmp/.X11-unix/X0` even though
+/// `/tmp/.X11-unix` is a protected path.
+///
+/// Sockets created inside the sandbox stay reachable to it. Side effects of any
+/// Landlock domain: connect() to a host abstract socket fails with EPERM (libxcb only
+/// falls back to the path socket on ENOENT/ECONNREFUSED, so X11 breaks: hence the
+/// opt-out), and ptrace-class access (/proc/<pid>/environ, cwd, ...) to processes
+/// outside the domain is denied. A nested sandbox can't undo an ancestor's domain.
+///
+/// HardRequirement: fails closed on kernels without the scope (Linux < 6.12).
+pub(crate) fn scope_abstract_unix_sockets() -> Result<(), RunnerError> {
+    use landlock::{CompatLevel, Compatible, Ruleset, RulesetAttr, Scope};
+
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .scope(Scope::AbstractUnixSocket)
+        .and_then(|ruleset| ruleset.create())
+        .and_then(|ruleset| ruleset.restrict_self())
+        .map(|_| ())
+        .map_err(|e| RunnerError::Landlock(e.to_string()))
 }
 
 /// Compiles a seccomp filter that returns `EACCES` from `socket(family, ..)` for each

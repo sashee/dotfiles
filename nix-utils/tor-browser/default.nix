@@ -16,6 +16,10 @@ let
 		network = true;
 		dev = true;
 		share_user = true;
+		# X11: libxcb tries @/tmp/.X11-unix/X<n> first and won't fall back to the path
+		# socket on the default block's EPERM (see runner scope_abstract_unix_sockets).
+		# Only takes effect when launched from outside a blocked sandbox (e.g. xmonad).
+		share_abstract_sockets = true;
 	};
 	bin = launcher.mkLauncher {
 		name = "tor-browser";

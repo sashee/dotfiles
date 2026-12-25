@@ -32,6 +32,14 @@ let
     then true
     else throw "${name}: fs.\"${consts.nixDaemonSocketDir}\" requires network = true (the nix daemon fetches with network access)";
 
+  # Abstract unix sockets live in the network namespace, so a network = false tool
+  # (--unshare-net) can't see the host's anyway: sharing them would be a silent no-op.
+  shareAbstractSockets = sandbox_restrictions.share_abstract_sockets or false;
+  validateAbstractSocketsNeedNetwork =
+    if !shareAbstractSockets || (sandbox_restrictions.network or false)
+    then true
+    else throw "${name}: share_abstract_sockets = true requires network = true (abstract sockets are per network namespace)";
+
   afMap = {
     AF_INET = 2;
     AF_INET6 = 10;
@@ -181,6 +189,7 @@ let
       restrict_to_git_root = restrict_to_current_folder;
       quiet = quiet;
       real_machine_id = sandbox_restrictions.real_machine_id or false;
+      share_abstract_sockets = shareAbstractSockets;
       optional_env_vars = consts.optionalEnvVars;
     };
 
@@ -303,6 +312,7 @@ ${pkgs.jq}/bin/jq . ${sandboxRestrictionsFile} >&2
 in
   assert validateNoConflicts;
   assert validateNixDaemonNeedsNetwork;
+  assert validateAbstractSocketsNeedNetwork;
   {
     inherit scripts;
   }
