@@ -31,6 +31,11 @@ pub struct RunnerConfig {
     pub quiet: bool,
     #[serde(default)]
     pub real_machine_id: bool,
+    /// Leave host abstract-namespace unix sockets reachable. When false (the default),
+    /// a Landlock scope blocks connecting to any abstract socket created outside the
+    /// sandbox; see [`crate::runtime::scope_abstract_unix_sockets`].
+    #[serde(default)]
+    pub share_abstract_sockets: bool,
     #[serde(default)]
     pub optional_env_vars: Vec<String>,
 }
@@ -399,6 +404,17 @@ mod tests {
         let c = parse(VALID);
         assert!(!c.quiet);
         assert!(!c.real_machine_id);
+    }
+
+    // Omitting the key must block (fail closed), not share.
+    #[test]
+    fn share_abstract_sockets_defaults_false() {
+        assert!(!parse(VALID).share_abstract_sockets);
+        assert!(parse(
+            r#"{"program_name":"t","bwrap":{"bin":"/b"},"command":{"bin":"/s"},
+               "share_abstract_sockets":true}"#
+        )
+        .share_abstract_sockets);
     }
 
     #[test]

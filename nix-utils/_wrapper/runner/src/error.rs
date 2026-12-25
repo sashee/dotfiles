@@ -71,6 +71,12 @@ pub enum RunnerError {
     #[error("seccomp setup failed: {0}")]
     Seccomp(String),
 
+    #[error(
+        "landlock setup failed: {0} (blocking abstract unix sockets needs Linux >= 6.12 \
+         with landlock in the LSM list; or set share_abstract_sockets = true)"
+    )]
+    Landlock(String),
+
     #[error("references ${name}, but {name} is not set")]
     UndefinedVariable { name: String },
 }

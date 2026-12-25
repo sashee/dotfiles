@@ -55,10 +55,16 @@ let
     # netns is unshared; no `dev` -> /dev is exactly consts.fakeDevEntries.
     probe-default = mkProbe { name = "probe-default"; };
 
-    # The unrestricted reference: shares the netns, no seccomp filter.
+    # The unrestricted reference: shares the netns, no seccomp filter. Host abstract
+    # sockets are still blocked (the runner's default Landlock scope).
     probe-net = mkProbe {
       name = "probe-net";
       sandbox_restrictions = { network = true; };
+    };
+    # probe-net with the abstract-socket opt-out: reaches host abstract listeners.
+    probe-net-abstract = mkProbe {
+      name = "probe-net-abstract";
+      sandbox_restrictions = { network = true; share_abstract_sockets = true; };
     };
 
     # autoBlock (no network) PLUS an explicit AF_UNIX block: even unix sockets refused.
