@@ -108,6 +108,7 @@ in
 		{ path = "$XDG_RUNTIME_DIR/pipewire-0"; type = "file"; }
 		{ path = "$XDG_RUNTIME_DIR/pipewire-0-manager"; type = "file"; }
 		{ path = "$XDG_RUNTIME_DIR/pulse"; type = "dir"; }
+		{ path = "$XDG_RUNTIME_DIR/akonadi"; type = "dir"; }
 		{ path = "$XDG_RUNTIME_DIR/p11-kit"; type = "dir"; }
 		# KDE crash handler (DrKonqi). Its launcher socket can spawn processes and
 		# expose coredump memory (potential secrets); nothing sandboxed needs it.
