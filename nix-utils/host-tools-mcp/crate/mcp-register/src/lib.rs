@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 pub mod cli;
 pub mod register;
 
-const MAX_TOOL_NAME_LEN: usize = 64;
+/// Longest tool name `tool_name` produces, and the registry's suffixed names keep to.
+pub const MAX_TOOL_NAME_LEN: usize = 64;
 
 pub fn log_root() -> PathBuf {
     env::var("TMPDIR")

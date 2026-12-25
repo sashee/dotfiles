@@ -18,10 +18,30 @@ pub mod tool_call;
 pub use mcp_register::{
     broker_socket_path, debug_enabled, debug_log, live_broker_server, log_root, BrokerToRunner,
     LiveServer, OutputStream, RegisteredCommand, RunnerToBroker, BROKER_SOCKET_NAME,
-    RUNNER_PROTOCOL_VERSION,
+    MAX_TOOL_NAME_LEN, RUNNER_PROTOCOL_VERSION,
 };
 
 pub const SOCKET_NAME: &str = "registry.sock";
+
+/// The name a registry lists a tool under: `requested` if it is free, else the
+/// first free `<requested>_2`, `<requested>_3`, … cut to fit
+/// [`MAX_TOOL_NAME_LEN`]. Two providers offering the same tool (e.g. `sh -c`
+/// from two hosts) are then both callable; the first keeps the plain name.
+pub fn free_tool_name(requested: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    std::iter::once(requested.to_string())
+        .chain((2u64..).map(|n| suffixed_tool_name(requested, n)))
+        .find(|candidate| !is_taken(candidate))
+        .expect("an endless sequence of distinct names always has a free one")
+}
+
+fn suffixed_tool_name(requested: &str, n: u64) -> String {
+    let suffix = format!("_{n}");
+    let stem = requested
+        .chars()
+        .take(MAX_TOOL_NAME_LEN.saturating_sub(suffix.len()))
+        .collect::<String>();
+    format!("{}{suffix}", stem.trim_end_matches('_'))
+}
 
 pub fn create_server_dir() -> io::Result<PathBuf> {
     let root = log_root();
@@ -176,8 +196,35 @@ pub fn progress_message(line_index: usize, stream: &str, line: &str) -> Progress
 
 #[cfg(test)]
 mod tests {
-    use super::{discover_in, SOCKET_NAME};
+    use super::{discover_in, free_tool_name, MAX_TOOL_NAME_LEN, SOCKET_NAME};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn free_tool_name_keeps_a_free_name_and_suffixes_a_taken_one() {
+        assert_eq!(free_tool_name("sh_c", |_| false), "sh_c");
+        assert_eq!(free_tool_name("sh_c", |name| name == "sh_c"), "sh_c_2");
+        assert_eq!(
+            free_tool_name("sh_c", |name| ["sh_c", "sh_c_2", "sh_c_3"].contains(&name)),
+            "sh_c_4"
+        );
+    }
+
+    #[test]
+    fn free_tool_name_suffix_fits_the_length_cap() {
+        let long = "a".repeat(MAX_TOOL_NAME_LEN);
+        let name = free_tool_name(&long, |name| name == long);
+        assert_eq!(name.len(), MAX_TOOL_NAME_LEN);
+        assert!(name.ends_with("a_2"), "got {name:?}");
+    }
+
+    #[test]
+    fn free_tool_name_does_not_double_the_separator_when_cutting() {
+        // Cutting to make room for `_2` would leave the stem ending in `_`.
+        let long = format!("{}_b", "a".repeat(MAX_TOOL_NAME_LEN - 3));
+        let name = free_tool_name(&long, |name| name == long);
+        assert!(!name.contains("__"), "got {name:?}");
+        assert!(name.ends_with("a_2"), "got {name:?}");
+    }
 
     #[test]
     fn discover_in_skips_non_sockets_and_returns_live_servers() {

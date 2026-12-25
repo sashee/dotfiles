@@ -522,8 +522,10 @@ async fn handle_downstream(stream: UnixStream, reconcile_every: Duration) {
                                 let _ = send_to_downstream(&mut writer, &BrokerToRunner::Cancel { call_id: cid_f }).await;
                             }
                         }
-                        // A registry refused the tool (e.g. the name is already
-                        // taken there), so it is not callable from that client:
+                        // A registry refused the tool (a name another provider
+                        // holds just gets a suffix, but e.g. a provider
+                        // registering its own name twice is refused), so it is
+                        // not callable from that client:
                         // tell the runner rather than leave it believing the
                         // registration went through.
                         ServerToProvider::Error { in_reply_to: UPSTREAM_REGISTER_ID, message } => {

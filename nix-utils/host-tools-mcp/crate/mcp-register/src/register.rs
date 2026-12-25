@@ -612,8 +612,10 @@ async fn read_output_stream<T: tokio::io::AsyncRead + Unpin>(
 ) {
     let mut reader = BufReader::new(stream);
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line).await {
+        // Bytes, not `read_line`: that fails on invalid UTF-8, which ended the
+        // stream, lost the rest and left the command to die of SIGPIPE.
+        let mut line = Vec::new();
+        match reader.read_until(b'\n', &mut line).await {
             Ok(0) => {
                 let _ = output_tx.send(OutputEvent::Closed);
                 break;
@@ -621,7 +623,9 @@ async fn read_output_stream<T: tokio::io::AsyncRead + Unpin>(
             Ok(_) => {
                 let _ = output_tx.send(OutputEvent::Line {
                     stream: kind,
-                    line: line.trim_end_matches(['\r', '\n']).to_string(),
+                    line: String::from_utf8_lossy(&line)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string(),
                 });
             }
             Err(_) => {

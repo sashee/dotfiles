@@ -643,6 +643,38 @@ fn prefix_cli_forwards_args_to_command_prefix() {
     );
 }
 
+// Output that is not valid UTF-8 (e.g. a modem's operator name in a legacy
+// encoding) used to end the stream: the rest was lost and later writes killed
+// the command with SIGPIPE, an error result with no text at all.
+#[test]
+fn shell_cli_keeps_output_after_non_utf8_bytes() {
+    let test_id = gen_test_id();
+    let _test_dir = test_dir(&test_id);
+    let mut server = ChildHarness::host_tools_mcp(&test_id);
+    wait_for_file(&server.socket_path());
+    initialize_client(&mut server);
+
+    let script = write_script(
+        &test_id,
+        "non-utf8.sh",
+        "#!/bin/sh\nset -eu\nprintf 'op: Caf\\351\\n'\nsleep 0.2\nprintf 'after\\n'\n",
+    );
+    let _cli = RegisterCli::shell(&script.to_string_lossy(), &test_id);
+
+    wait_for_tools(&mut server, &["non_utf8_sh"]);
+    call_tool(&mut server, 2, "non_utf8_sh", json!({}));
+
+    let response = server.recv_matching(DEFAULT_TIMEOUT, |message| message["id"] == json!(2));
+    assert_eq!(
+        response["result"]["structuredContent"],
+        json!({
+            "exitCode": 0,
+            "stdout": "op: Caf\u{FFFD}\nafter",
+            "stderr": ""
+        })
+    );
+}
+
 // A command that cannot be started must still answer the call: dropping the
 // error left the client waiting until its own timeout.
 #[test]
@@ -1657,11 +1689,10 @@ fn broker_bridges_register_cli_to_server() {
 }
 
 #[test]
-fn duplicate_registration_through_broker_fails_the_second_cli() {
-    // Two mcp-register --prefix processes with the same prefix (differing only in
-    // environment, which is not part of the tool name) map to one tool name. The
-    // server rejects the second; the broker must surface that so the second CLI
-    // exits with the error instead of idling as a tool that never gets called.
+fn duplicate_registration_through_broker_gets_a_suffixed_name() {
+    // Two mcp-register --prefix processes with the same prefix (e.g. `sh -c` from
+    // the laptop and from a remote box) map to one tool name. The server lists the
+    // second under a suffixed name, so both are callable.
     let test_id = gen_test_id();
     let _test_dir = test_dir(&test_id);
     let mut server = ChildHarness::host_tools_mcp(&test_id);
@@ -1672,21 +1703,20 @@ fn duplicate_registration_through_broker_fails_the_second_cli() {
     wait_for_file(&test_log_root(&test_id).join("broker.sock"));
 
     let prefix = prefix_argv(&["sh".to_string(), "-c".to_string()]);
-    let _first = RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix, &test_id);
+    let first = RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix, &test_id);
     wait_for_tools(&mut server, &["sh_c"]);
+    let _second = RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix, &test_id);
+    wait_for_tools(&mut server, &["sh_c", "sh_c_2"]);
 
-    let mut second =
-        RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix, &test_id);
-    second.recv_stderr_matching(EXTENDED_TIMEOUT, |line| line.contains("tool sh_c already exists"));
-    assert!(!second.wait().success(), "the rejected CLI must exit non-zero");
-
-    // The first registration is unaffected.
-    call_tool(&mut server, 2, "sh_c", json!({ "args": ["echo still-first"] }));
+    // With the first gone, the suffixed tool is still served, by the second.
+    drop(first);
+    wait_for_tools(&mut server, &["sh_c_2"]);
+    call_tool(&mut server, 2, "sh_c_2", json!({ "args": ["echo from-second"] }));
     let response = server.recv_matching(EXTENDED_TIMEOUT, |message| message["id"] == json!(2));
     let text = response["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_default();
-    assert!(text.contains("still-first"), "expected command output, got {text:?}");
+    assert!(text.contains("from-second"), "expected command output, got {text:?}");
 }
 
 fn initialize_client(server: &mut ChildHarness) {
