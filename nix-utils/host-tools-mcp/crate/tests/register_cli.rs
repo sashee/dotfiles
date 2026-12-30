@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -220,6 +221,9 @@ impl RegisterCli {
                 match stderr.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) => {
+                        // Captured by the test harness, so a failing test shows
+                        // why the CLI exited.
+                        eprintln!("[mcp-register] {}", line.trim_end());
                         if stderr_tx.send(line.trim_end().to_string()).is_err() {
                             break;
                         }
@@ -1643,7 +1647,7 @@ impl BrokerProc {
     /// Spawn and wait until it accepts connections.
     fn start(test_id: &str) -> Self {
         let broker = Self::spawn(test_id);
-        wait_for_file(&test_log_root(test_id).join("broker.sock"));
+        wait_for_listener(&test_log_root(test_id).join("broker.sock"));
         broker
     }
 }
@@ -1671,7 +1675,7 @@ fn broker_bridges_register_cli_to_server() {
 
     let _broker = BrokerProc::spawn(&test_id);
     let broker_sock = test_log_root(&test_id).join("broker.sock");
-    wait_for_file(&broker_sock);
+    wait_for_listener(&broker_sock);
 
     let _cli = RegisterCli::spawn(
         env!("CARGO_BIN_EXE_mcp-register"),
@@ -1700,7 +1704,7 @@ fn duplicate_registration_through_broker_gets_a_suffixed_name() {
     initialize_client(&mut server);
 
     let _broker = BrokerProc::spawn(&test_id);
-    wait_for_file(&test_log_root(&test_id).join("broker.sock"));
+    wait_for_listener(&test_log_root(&test_id).join("broker.sock"));
 
     let prefix = prefix_argv(&["sh".to_string(), "-c".to_string()]);
     let first = RegisterCli::spawn(env!("CARGO_BIN_EXE_mcp-register"), &prefix, &test_id);
@@ -1807,6 +1811,21 @@ fn call_tool(server: &mut ChildHarness, id: i64, tool: &str, extra_params: Value
         "method": "tools/call",
         "params": params,
     }));
+}
+
+/// Wait until the broker accepts connections. Its socket file appears at
+/// `bind()`, but connects are refused until the separate `listen()` call, and
+/// `mcp-register` tries only once, so `wait_for_file` alone races (CI flake
+/// under load). The broker ignores a connection that closes without registering.
+fn wait_for_listener(path: &Path) {
+    let deadline = Instant::now() + FILE_TIMEOUT;
+    while Instant::now() < deadline {
+        if UnixStream::connect(path).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for a listener at {}", path.display());
 }
 
 fn wait_for_file(path: &Path) {
